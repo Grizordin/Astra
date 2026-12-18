@@ -1,13 +1,12 @@
 // ==UserScript==
 // @name         AnimeSSS — Астра · Автобой PvE
 // @namespace    https://animesss.tv/
-// @version      1.2.0
-// @description  Автобой PvE для AnimeSSS. Три режима, лимиты карт, ульты и добровольная отправка журнала после боя.
+// @version      1.2.1
+// @description  Автобой PvE для AnimeSSS. После запуска обязателен отчёт о бое в Cloudflare и карточка доступа в Discord (ник, клуб, сайт, версия, IP, страна, User-Agent).
 // @homepageURL  https://github.com/Grizordin/Astra
 // @supportURL   https://github.com/Grizordin/Astra/issues
 // @updateURL    https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.meta.js
 // @downloadURL  https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js
-// @grant        GM_addValueChangeListener
 // @match        https://animesss.tv/*
 // @match        https://animesss.com/*
 // @run-at       document-start
@@ -179,38 +178,25 @@
   // Private userscript storage is shared by the site's pages and both domains.
   // No remote requests while sampling. Only normalized fields reach this queue.
   function astraQueue({endpoint,version,battle,identity,publicReport=true,now=()=>Date.now()}) {
-    const fmt=astraEvents(), prefix='astra:q:1:', header=prefix+'fight:', pause=prefix+'pause', lease=prefix+'lease';
+    const fmt=astraEvents();
     const size=25, terminal=['finished','cancelled','settling','ended'], owner=crypto.randomUUID();
     const enabled=typeof GM_getValue==='function' && typeof GM_setValue==='function' &&
       typeof GM_deleteValue==='function' && typeof GM_listValues==='function' && typeof GM_xmlhttpRequest==='function';
     const get=(k,d=null)=>GM_getValue(k,d), put=(k,v)=>GM_setValue(k,v), del=k=>GM_deleteValue(k);
+    // Resume an existing 1.2.0 upload only if it was already authorized.
+    // Never reactivate a discarded log when starting a new battle.
+    let legacy=!publicReport;
+    if(publicReport && enabled){
+      try{legacy=get('astra:share-reports:v1',false)===true;}catch{}
+    }
+    const prefix=legacy?'astra:q:1:':'astra:q:2:', header=prefix+'fight:', pause=prefix+'pause', lease=prefix+'lease';
     const page=(id,i)=>prefix+id+':p'+i;
     const nn=x=>Number.isSafeInteger(+x)&&x!=null&&+x>=0?+x:null;
     let snap=null, storage='', rows=[], active=null, armed=false, timer, busy=false, localFault=false, lastPause='';
     let auto=null, human=0, drift=0, disabled=false;
-    const shareKey='astra:share-reports:v1';
-    function sharing(){
-      try{return enabled && (!publicReport || get(shareKey,false)===true);}catch{return false;}
-    }
-    function forgetCache(){
-      clearTimeout(timer);
-      snap=null;active=null;storage='';rows=[];armed=false;auto=null;human=0;lastPause='';
-    }
-    function setSharing(value){
-      if(!enabled||!publicReport)return false;
-      try{
-        put(shareKey,!!value);
-        if(value){later(6000);}
-        else{
-          forgetCache();
-          for(const k of GM_listValues())if(k.startsWith(prefix))del(k);
-        }
-      }catch{localFault=true;}
-      return sharing();
-    }
-    const safe=fn=>(...args)=>{if(!sharing())return;try{return fn(...args);}catch{localFault=true;}};
+    const safe=fn=>(...args)=>{if(!enabled)return;try{return fn(...args);}catch{localFault=true;}};
     function later(ms){
-      if(!sharing()||disabled)return;
+      if(!enabled||disabled)return;
       clearTimeout(timer);
       timer=setTimeout(()=>{pump().catch(()=>later(60000));},Math.max(1200,ms));
     }
@@ -232,6 +218,9 @@
       if(prev?.serial>active.serial){
         active=prev;
         rows=readRows(prev);
+      }
+      if(publicReport && active.since){
+        incoming=incoming.filter(e=>e.ts>=active.since || e.kind==='start' || e.kind==='stop');
       }
       if(incoming.length){
         const combined=fmt.merge(rows,incoming);
@@ -266,7 +255,7 @@
         active=get(k); rows=active?readRows(active):[];
       }
       if(!active && armed && !snap.outcome){
-        active={session:{id:crypto.randomUUID(),battleId:snap.battleId,...user,host:location.hostname,
+        active={since:publicReport?snap.at:0,session:{id:crypto.randomUUID(),battleId:snap.battleId,...user,host:location.hostname,
           version,startedAt:snap.start,endAt:snap.endAt,finishedAt:0,outcome:'',
           damage:null,actionCount:null,spent:{c:null,d:null,e:null}},pages:0,count:0,
           cursor:0,failures:0,next:0,sealed:false,due:snap.deadline,serial:0};
@@ -311,7 +300,7 @@
       if(!battle||!data?.ok)return;
       const b=data.battle, v=data.viewer, at=nn(data.server_time_ms);
       if(!b || !v || !at){
-        if(!active && meta?.mode==='manual' && snap && !snap.outcome && +data.battle_id===snap.battleId)
+        if(!publicReport && !active && meta?.mode==='manual' && snap && !snap.outcome && +data.battle_id===snap.battleId)
           mark('manual','start',{reason:'Ручное действие'});
         if(active && !active.sealed && +data.battle_id===active.session.battleId){
           const events=fmt.fromReply(data,meta);
@@ -329,7 +318,7 @@
         actionCount:nn(v.action_count),spent:{c:nn(v.spent_c),d:nn(v.spent_d),e:nn(v.spent_e)}};
       const incoming=fmt.fromState(data);
       handleSnapshot(next,incoming);
-      if(!active && snap===next)next.recent=incoming;
+      if(!publicReport && !active && snap===next)next.recent=incoming;
     }
     function fromDOM(s){
       if(!battle || !s || !s.ident || s.current || s.safety&&!s.terminal)return;
@@ -412,7 +401,7 @@
       });
     }
     async function pump(){
-      if(!sharing()||busy||disabled)return;
+      if(!enabled||busy||disabled)return;
       let delay=30000, held=false;
       busy=true;
       try{
@@ -441,7 +430,7 @@
         if(active?.session.id===h.session.id)active=h;
         const part=h.cursor,parts=Math.max(1,h.pages);
         const events=get(page(h.session.id,part),h.count?null:[]);
-        if(!Array.isArray(events)||!sharing())return;
+        if(!Array.isArray(events))return;
         const ok=await send({v:1,session:h.session,part,parts,events});
         const fresh=get(k);
         if(!fresh || fresh.session.id!==h.session.id || fresh.cursor!==part)return;
@@ -468,21 +457,14 @@
       }
     }
     if(enabled){
-      if(publicReport && typeof GM_addValueChangeListener==='function'){
-        GM_addValueChangeListener(shareKey,(name,prev,value,remote)=>{
-          if(!remote)return;
-          if(value)later(6000);else forgetCache();
-        });
-      }
       later(battle?20000:6000);
       window.addEventListener('online',()=>later(4000));
       window.addEventListener('pagehide',()=>{disabled=true;clearTimeout(timer);});
       window.addEventListener('pageshow',()=>{disabled=false;later(battle?20000:6000);});
     }
-    return {capture:safe(capture),mark:safe(mark),pump,request:safe(request),manual:safe(manual),setSharing,sharing,enabled,
+    return {capture:safe(capture),mark:safe(mark),pump,request:safe(request),manual:safe(manual),
       fromDOM:safe(fromDOM),intent:safe(intent),
       status:()=>!enabled?'Журналу нужен Tampermonkey':localFault?'Ошибка локального журнала':
-        !sharing()?'Какие данные отправляются?':
         active?.sealed?'Отправка журнала после боя':active?'Записей в журнале · '+active.count:
         'Журнал · после боя в D1 и Discord'};
   }
@@ -494,7 +476,7 @@
     const club=Array.from(document.querySelectorAll('a[href*="/clubs/"]')).find(a=>a.textContent.trim()==='Мой клуб');
     return {nick,clubId:club?.pathname?.match(/^\/clubs\/(\d+)/)?.[1]};
   }
-  const journal=astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.2.0',battle:inBattle,identity:player});
+  const journal=astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.2.1',battle:inBattle,identity:player});
   if(!inBattle)return;
   const site=typeof unsafeWindow!=='undefined'?unsafeWindow:window;
   const ranks = ['e', 'd', 'c'];
@@ -1373,9 +1355,6 @@
     setText('[data-title]',busy?modes[mode]+' · '+issued:'Астра · Автобой');
     setText('[data-status]',running?(note||'Идёт бой'):starting?'Проверяю вкладки':s?.safety||note||'Ручной запуск · Esc для остановки');
     setText('[data-last]',lastMove);
-    setText('[data-journal]',journal.status());
-    $(ui,'[data-share]').checked=journal.sharing();
-    $(ui,'[data-share]').disabled=busy||!journal.enabled;
     if (!s) return;
     const weak=s.weak?'  ·  +'+fmt((s.weakFactor-1)*100)+'% '+s.weak.toUpperCase():'';
     setText('[data-energy-info]',fmt(s.charge)+'%  ·  '+s.slots.toUpperCase().padEnd(3,'–')+weak);
@@ -1434,24 +1413,6 @@
       '<small data-verified>По желанию до старта. Проверяет «Мои карты» и берёт меньший остаток.</small></details></fieldset>'+
       '<footer><div class="line"><span>Заряд и слоты</span><b data-energy-info></b></div><p data-rate data-for="pace"></p>'+
       '<p data-last></p><small data-fallback></small><small>Чтобы изменить настройки, остановите автобой.</small></footer></main></section>';
-    const sharing=document.createElement('details');
-    sharing.innerHTML='<summary data-journal>Журнал боя</summary><small>При включении после боя в Cloudflare D1 поступят ник, клуб, сайт, версия, режимы, ручные и автоматические действия и урон. Discord кликера получит карточку доступа с ником, клубом, сайтом, версией, IP, страной, User-Agent и временем. Отключение удалит очередь в этом профиле.</small>';
-    const label=document.createElement('label');
-    label.innerHTML='<input type="checkbox" data-share>Отправлять журнал после боя';
-    const input=label.querySelector('input');
-    input.checked=journal.sharing(); input.disabled=!journal.enabled;
-    input.onchange=()=>{
-      if(input.checked){
-        sharing.open=true;
-        if(!window.confirm(sharing.querySelector('small').textContent+'\n\nРазрешить отправку?')){input.checked=false;return;}
-      }
-      input.checked=journal.setSharing(input.checked);
-      if(input.checked && state?.phase==='battle'){
-        journal.capture({ok:true,server_time_ms:state.at,battle:{id:state.id,mode:state.mode,status:state.phase,starts_at_ms:state.start,ends_at_ms:state.end},viewer:{joined:state.joined,side:state.side,spectator:state.spectator,damage:state.damage,action_count:state.actionCount,spent_c:state.spent.c,spent_d:state.spent.d,spent_e:state.spent.e}});
-      }
-      schedule(0);
-    };
-    $(ui,'footer').append(label,sharing);
     document.body.append(host);
     updateOptions();
     $(ui,'fieldset').addEventListener('change',saveOptions);
