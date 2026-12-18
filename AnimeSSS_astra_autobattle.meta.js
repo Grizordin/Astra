@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AnimeSSS — Астра · Автобой PvE
 // @namespace    https://animesss.tv/
-// @version      1.2.1
+// @version      1.3.0
 // @description  Автобой PvE для AnimeSSS. После запуска обязателен отчёт о бое в Cloudflare и карточка доступа в Discord (ник, клуб, сайт, версия, IP, страна, User-Agent).
 // @homepageURL  https://github.com/Grizordin/Astra
 // @supportURL   https://github.com/Grizordin/Astra/issues
