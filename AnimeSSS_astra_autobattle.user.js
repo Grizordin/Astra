@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AnimeSSS — Астра · Автобой PvE
 // @namespace    https://animesss.tv/
-// @version      1.5.1
+// @version      1.5.2
 // @description  Автобой PvE. При первом входе на каждой версии отправляет в Discord ник, клуб, сайт, версию, IP, страну и User-Agent. Журнал уходит в Cloudflare после боя.
 // @homepageURL  https://github.com/Grizordin/Astra
 // @supportURL   https://github.com/Grizordin/Astra/issues
@@ -1019,9 +1019,9 @@
     const club=Array.from(document.querySelectorAll('a[href*="/clubs/"]')).find(a=>a.textContent.trim()==='Мой клуб');
     return {nick:nick.trim(),clubId:club?.pathname?.match(/^\/clubs\/(\d+)/)?.[1]};
   }
-  const journal=astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.5.1',battle:inBattle,identity:player});
+  const journal=astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.5.2',battle:inBattle,identity:player});
   const preferences=astraPreferences(), autoStart=astraAutoStart();
-  const services=astraServices({version:'1.5.1',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
+  const services=astraServices({version:'1.5.2',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
   if(!inBattle)return;
   const site=typeof unsafeWindow!=='undefined'?unsafeWindow:window;
   const ranks = ['e', 'd', 'c'];
@@ -1965,7 +1965,7 @@
         return;
       }
       if (!ui) mount();
-      else if (!ui.host.isConnected || ui.host.previousElementSibling!==root) root.after(ui.host);
+      else placePanel(root,ui.host);
       const s=read(root);
       journal.fromDOM(s);
       autoStart.tick(root,s);
@@ -2124,6 +2124,19 @@
       active.ult && !s.laneFree?'Линия ульты занята. Обычные удары продолжаются.':'';
     setText('[data-fallback]',fallback||why);
   }
+  function placePanel(root,host) {
+    // The visible receipt follows the entire hand, SSS and ultimate strip.
+    // The similarly worded gesture hint is inside the deck, above the cards.
+    const receipt=$(root,'.aw-receipt');
+    const stage=receipt?null:$(root,'.aw-stage') || $(root,'[data-combat-dock]');
+    host.toggleAttribute('data-embedded',!!(receipt || stage));
+    if (receipt) {
+      if (receipt.previousElementSibling!==host) receipt.before(host);
+    } else {
+      const anchor=stage || root;
+      if (anchor.nextElementSibling!==host) anchor.after(host);
+    }
+  }
   function mount() {
     const host=document.createElement('div');
     host.id='astra-autobattle';
@@ -2137,6 +2150,8 @@
       section{--gold:#ffd0ad;--light:#fff0d9;--muted:#c5bdd5;--edge:#b59ec72f;--pad:clamp(12px,2cqi,30px);
         background:#19182a;border:1px solid #85627c80;border-radius:16px;overflow:hidden;box-shadow:0 14px 58px #120c1f6b;
         font-variant-numeric:tabular-nums}
+      :host([data-embedded]){margin:0}
+      :host([data-embedded]) section{border-radius:0;border-width:1px 0 0;box-shadow:none}
       svg{display:block;width:17px;height:17px;flex:none;stroke:currentColor;fill:none;stroke-width:1.7;
         stroke-linecap:round;stroke-linejoin:round;pointer-events:none}
       h2,p,fieldset,button,input,select{margin:0}
@@ -2323,7 +2338,7 @@
       '<button type="button" data-check-stock>Сверить открытые C, D, E</button>'+
       '<small data-verified>До старта можно сверить запас с разделом «Мои карты». Учитывается меньшее значение.</small></aside></div></details></fieldset></main>'+
       '<footer><div data-status role="status"></div></footer></section>';
-    arena().after(host);
+    placePanel(arena(),host);
     services.attach(ui);
     autoStart.attach();
     updateOptions();
