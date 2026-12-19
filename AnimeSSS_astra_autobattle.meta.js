@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AnimeSSS — Астра · Автобой PvE
 // @namespace    https://animesss.tv/
-// @version      1.5.2
+// @version      1.5.3
 // @description  Автобой PvE. При первом входе на каждой версии отправляет в Discord ник, клуб, сайт, версию, IP, страну и User-Agent. Журнал уходит в Cloudflare после боя.
 // @homepageURL  https://github.com/Grizordin/Astra
 // @supportURL   https://github.com/Grizordin/Astra/issues

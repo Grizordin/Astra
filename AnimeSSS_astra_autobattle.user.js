@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AnimeSSS — Астра · Автобой PvE
 // @namespace    https://animesss.tv/
-// @version      1.5.2
+// @version      1.5.3
 // @description  Автобой PvE. При первом входе на каждой версии отправляет в Discord ник, клуб, сайт, версию, IP, страну и User-Agent. Журнал уходит в Cloudflare после боя.
 // @homepageURL  https://github.com/Grizordin/Astra
 // @supportURL   https://github.com/Grizordin/Astra/issues
@@ -197,6 +197,7 @@
     let snap=null, storage='', rows=[], active=null, armed=false, timer, busy=false, localFault=false, lastPause='';
     let auto=null, latest=null, human=0, drift=0, disabled=false, lastDiag='', diagAt=0, diagSerial=0;
     const greatest=(a,b)=>nn(b)==null?a:nn(a)==null?nn(b):Math.max(a,b);
+    const traceKey=(id,nick)=>header+id+':'+encodeURIComponent(nick.toLowerCase());
     const safe=fn=>(...args)=>{if(!enabled)return;try{return fn(...args);}catch{localFault=true;}};
     function later(ms){
       if(!enabled||disabled)return;
@@ -233,9 +234,11 @@
             put(page(active.session.id,i/size),chunk); dirty=true;
           }
         }
+        const oldPages=active.pages;
         rows=combined;
         active.pages=Math.ceil(rows.length/size);
         active.count=rows.length;
+        for(let i=active.pages;i<oldPages;i++)del(page(active.session.id,i));
       }
       if(dirty || !active.saved){
         active.writer=owner; active.serial++; active.saved=true;
@@ -245,20 +248,22 @@
     function chooseIdentity(){
       const info=identity()||{};
       const nick=String(info.nick||'').trim().replace(/[\u0000-\u001f\u007f<>@]/g,'').slice(0,80);
-      const clubId=String(snap.clubId||info.clubId||'unknown');
+      const clubId=String(snap?.clubId||info.clubId||'unknown');
       return {nick,clubId:/^\d{1,16}$/.test(clubId)?clubId:'unknown'};
     }
     function restore(){
       if(!snap || !snap.battleId || !snap.endAt)return false;
       const user=chooseIdentity();
       if(!user.nick)return false;
-      const k=header+snap.battleId+':'+encodeURIComponent(user.nick.toLowerCase());
+      const k=traceKey(snap.battleId,user.nick);
       if(k!==storage){
+        if(storage){armed=false;latest=auto=null;human=0;}
         storage=k;
-        active=get(k); rows=active?readRows(active):[];
+        active=get(k); rows=active&&!active.sealed?readRows(active):[];
       }
       if(!active && armed && !snap.outcome){
-        active={since:publicReport?snap.at:0,session:{id:crypto.randomUUID(),battleId:snap.battleId,...user,host:location.hostname,
+        active={since:publicReport?snap.at:0,baseline:{count:nn(snap.actionCount),damage:nn(snap.damage)},
+          session:{id:crypto.randomUUID(),battleId:snap.battleId,...user,host:location.hostname,
           version,startedAt:snap.start,endAt:snap.endAt,finishedAt:0,outcome:'',
           damage:null,actionCount:null,spent:{c:null,d:null,e:null}},pages:0,count:0,
           cursor:0,failures:0,next:0,sealed:false,due:snap.deadline,serial:0};
@@ -303,7 +308,7 @@
       if(snap && snap.battleId===next.battleId){
         if((next.at<snap.at && !(snap.dom && !next.dom && next.outcome)) || (snap.outcome&&!next.outcome))return;
       }else if(snap){
-        armed=false;storage='';active=null;rows=[];auto=null;
+        armed=false;storage='';active=null;rows=[];auto=latest=null;human=0;
       }
       snap=next; drift=next.at-now();
       const tag=next.battleId+'|'+next.endAt+'|'+next.outcome;
@@ -335,21 +340,61 @@
         deadline:now()+Math.max(0,endAt-at)+15000,clubId:nn(v.club_id),damage:nn(v.damage),
         actionCount:nn(v.action_count),spent:{c:nn(v.spent_c),d:nn(v.spent_d),e:nn(v.spent_e)}};
       const incoming=fmt.fromState(data);
-      if(active && +b.id===active.session.battleId && (outcome || data.resync) && !active.sealed &&
-         snap && (at<snap.at || snap.outcome && !outcome)){
-        // A delayed resync can add older event IDs even when the DOM ended the fight.
-        persist(incoming);
+      if(snap?.battleId===+b.id && (at<snap.at || snap.outcome && !outcome)){
+        // Delayed batches may fill a gap even when their aggregate state is obsolete.
+        if(active && !active.sealed && incoming.length && chooseIdentity().nick===active.session.nick)
+          persist(incoming);
       }
       handleSnapshot(next,incoming);
       if(!publicReport && !active && snap===next)next.recent=incoming;
     }
+    function backfill(battleId,viewerId,events){
+      if(!active || active.sealed || active.session.battleId!==battleId ||
+         !viewerId || !Array.isArray(events) || !events.length || chooseIdentity().nick!==active.session.nick)return;
+      const own=fmt.fromState({battle:{id:battleId},viewer:{user_id:viewerId},events});
+      if(own.length)persist(own);
+    }
+    function receiptAmount(){
+      const receipt=document.querySelector('#asCastleSiege [data-receipt-text]')?.textContent||'';
+      const match=receipt.match(/^Сервер подтвердил:\s*(?:(?:Удар|Дракон клуба|Луч пробуждения)\s*·\s*)?([\d\s]+)\s+урона(?:\s|$)/i);
+      return match?nn(match[1].replace(/\s/g,'')):null;
+    }
+    // Track personal counters separately from server events. Never derive card
+    // spend or invent hits by dividing an aggregate change across several actions.
+    function screenDelta(s,at){
+      if(!active || active.sealed || active.session.battleId!==s.ident || chooseIdentity().nick!==active.session.nick)return [];
+      const prev=active.session, n=nn(s.ownCount), dmg=nn(s.mine);
+      if(n==null || dmg==null || prev.actionCount==null || prev.damage==null ||
+         n<prev.actionCount || dmg<prev.damage || n===prev.actionCount && dmg===prev.damage)return [];
+      const step=n-prev.actionCount, amount=dmg-prev.damage;
+      const m=latest, related=step===1 && m && !m.logged && m.before===prev.actionCount &&
+        m.damageBefore===prev.damage && m.until>=now() && !human && ['beam','card'].includes(m.kind);
+      // Parse only the number in the site's own confirmation. No free text is stored.
+      const confirmed=!!related && amount>0 && m.priorReceipt!==amount && receiptAmount()===amount;
+      const label='Экран · №'+n+' · +'+step+' действ. · +'+amount+' урона';
+      if(related)m.traced=true;
+      return [{id:'m:'+n+':'+dmg+':screen',ts:at,kind:'attempt',mode:related?m.mode:'unknown',
+        method:related?(m.kind==='beam'?'basic':'supply'):'unknown',
+        rank:related?m.rank:'',qty:related?m.qty:0,energy:related?m.energy:null,
+        reason:(label+(related?' · '+m.reason:'')).slice(0,100),screen:{n,dmg,amount,confirmed}}];
+    }
     function fromDOM(s){
       if(!battle || !s || !s.ident || s.current || s.safety&&!s.terminal)return;
       const at=now()+drift;
+      if(!snap && s.terminal){
+        // F5 can land directly on the result page. Only finish a prior session.
+        const nick=chooseIdentity().nick;
+        const h=nick && get(traceKey(s.ident,nick));
+        if(!h || h.sealed || h.session.outcome)return;
+        handleSnapshot({battleId:s.ident,at,start:h.session.startedAt,endAt:h.session.endAt,
+          deadline:now()+20000,outcome:'ended',dom:true,damage:nn(s.mine),actionCount:nn(s.ownCount)},[]);
+        return;
+      }
       if(snap?.battleId===s.ident && (snap.outcome || (!s.terminal && snap.endAt))){
         if(!snap.outcome && active && (s.mine!=null && s.mine>(snap.damage??-1) || s.ownCount!=null && s.ownCount>(snap.actionCount??-1))){
+          const trace=screenDelta(s,at);
           snap.damage=greatest(snap.damage,s.mine);snap.actionCount=greatest(snap.actionCount,s.ownCount);
-          snap.dom=true;update();
+          snap.dom=true;update(trace);
         }
         return;
       }
@@ -357,7 +402,7 @@
       const endAt=snap?.endAt||at+Math.ceil(s.left*1000);
       handleSnapshot({battleId:s.ident,at,start:snap?.start||at,endAt,
         deadline:now()+Math.max(0,endAt-at)+20000,outcome:s.terminal?'ended':'',dom:true,
-        damage:nn(s.mine),actionCount:nn(s.ownCount),spent:s.reported||{}},[]);
+        damage:nn(s.mine),actionCount:nn(s.ownCount),spent:s.reported||{}},screenDelta(s,at));
     }
     function mark(mode,kind,extra={}){
       if(!battle)return;
@@ -375,10 +420,31 @@
     }
     // Mark the intended action before the native handler runs. A busy game can
     // delay fetch until a poll has finished, so the tag follows the request.
-    function intent(mode,move,s,issuedAt=now()) {
+    function explain(mode,move,s,cfg,locks,at){
+      const original=move.reason||'';
+      if(move.kind!=='beam' || !cfg || !original.includes('Нет подходящих карт'))return original;
+      const prefix=original.split(' · ')[0]+' · ';
+      if(s.current?.cardsAllowed===false)return prefix+'карты недоступны на арене';
+      if(locks?.cards>at)return prefix+'проверка расхода карт, осталось '+Math.ceil((locks.cards-at)/1000)+' с';
+      if(mode==='free' && !s.weak)return prefix+'экономия';
+      const labels=new Set();
+      for(const r of ['c','d','e']){
+        if(mode==='free' && r!==s.weak)continue;
+        if(s.cooling?.[r])labels.add('откат');
+        else if(s.stock?.[r]==null)labels.add('запас неизвестен');
+        else if(s.stock[r]<=cfg.keep[r])labels.add(s.stock[r]?'резерв':'нет карт');
+        else if(cfg.limit[r]!=null && s.spent?.[r]==null)labels.add('расход неизвестен');
+        else if(cfg.limit[r]!=null && s.spent[r]>=cfg.limit[r])labels.add('лимит');
+        else if(!s.hand?.includes(r) && !s.batch)labels.add('нет в руке и недоступна серия');
+        else labels.add('условия режима');
+      }
+      return labels.size?(prefix+[...labels].join(', ')).slice(0,92):original;
+    }
+    function intent(mode,move,s,issuedAt=now(),cfg,locks) {
       if(!active || active.sealed)return;
       auto={mode,kind:move.kind,rank:move.rank||'',qty:move.count||0,combo:move.combo||'',
-        energy:Math.floor(s.charge||0),weak:s.weak||'',until:now()+4500,reason:move.reason||'',
+        energy:Math.floor(s.charge||0),weak:s.weak||'',until:now()+4500,reason:explain(mode,move,s,cfg,locks,issuedAt),
+        before:s.ownCount,damageBefore:s.mine,priorReceipt:receiptAmount(),
         issuedAt,ts:issuedAt+drift};
       if(move.kind!=='slots')latest=auto;
       human=0;
@@ -387,7 +453,7 @@
     function outcome(issuedAt,status){
       const m=latest;
       if(!m || m.issuedAt!==issuedAt || !active || active.sealed)return;
-      if(status==='accepted'){latest=null;return;}
+      if(status==='accepted' || (m.traced && status==='counters')){latest=null;return;}
       const label={refused:'Отказ сервера',cooldown:'Откат ранга',uncertain:'Нет подтверждения',
         counters:'Изменились счётчики',disconnected:'Связь прервана'}[status];
       if(!label || m.logged===status)return;
@@ -398,13 +464,73 @@
         reason:(label+' · '+m.reason).slice(0,100)}]);
       if(status==='refused'||status==='cooldown')latest=null;
     }
-    // Existing D1 accepts "attempt" with method "unknown" for non-damage diagnostics.
+    // Sum repeated waits in half-minute windows. Keep disconnects, settings,
+    // battle actions and refusals as individual records with their own times.
+    const waitLabels=['Сверка данных арены','Проверка действия на сайте','Восстановление связи с ареной',
+      'Ручное действие · скоро продолжу','Вернитесь на арену','Ошибка связи или действия на сайте',
+      'вкладка скрыта','Нет сети','Ожидание свежих данных','Жду обновления разметки арены',
+      'Отказ','Ранг','Личный','Союзник','Команда','Проверка'];
     function diagnostic(mode,reason){
-      if(!active || active.sealed || !reason || (lastDiag===reason && now()-diagAt<5000))return;
+      if(!active || active.sealed || !reason)return;
+      if(reason.startsWith('Пауза · ') && waitLabels.includes(reason.slice(8)))return;
+      const duration=/^(Конец паузы|Ожидание ульты) · (\d+) мс · (?:Пауза · )?(.+)$/.exec(reason);
+      const index=duration?waitLabels.indexOf(duration[3]):-1;
+      if(index>=0){
+        const ts=now()+drift, pause=duration[1]==='Конец паузы';
+        const id=['m',Math.floor(ts/30000),mode,pause?'p':'u',index].join(':');
+        const prior=rows.find(r=>r.id===id);
+        const ms=Number(duration[2]),count=(prior?.rollup?.count||0)+1;
+        const total=(prior?.rollup?.total||0)+ms,max=Math.max(prior?.rollup?.max||0,ms);
+        const label=(pause?'Пауза · ':'')+duration[3];
+        const desc=count===1?duration[1]+' · '+ms+' мс · '+label:
+          (pause?'':'Ульта · ')+label+' · ×'+count+' · '+total+' мс · макс '+max+' мс';
+        persist([{id,kind:'attempt',mode,ts:prior?.ts||ts,method:'unknown',qty:0,
+          reason:('Статус · '+desc).slice(0,100),rollup:{count,total,max}}]);
+        return;
+      }
+      if(lastDiag===reason && now()-diagAt<5000 && reason!=='Разрыв связи с ареной')return;
       lastDiag=reason;diagAt=now();
       const ts=diagAt+drift;
       persist([{id:'m:'+ts+':info:'+(++diagSerial),kind:'attempt',mode,ts,method:'unknown',qty:0,
         reason:('Статус · '+reason).slice(0,100)}]);
+    }
+    // Called once, after the existing grace period and before the first upload.
+    // A screen observation is not a second server event. Promote only a matching
+    // confirmation that closes an exact gap in BOTH personal totals.
+    function reconcile(h){
+      const s=h.session, history=readRows(h);
+      const seen=history.filter(r=>r.screen);
+      if(!seen.length && !history.some(r=>r.rollup))return;
+      const real=history.filter(r=>r.kind==='hit'||r.kind==='ultimate');
+      const count=real.length, damage=real.reduce((n,r)=>n+(r.damage||0),0);
+      const filled=new Set();
+      const baseCount=h.baseline?.count??0,baseDamage=h.baseline?.damage??0;
+      if(s.actionCount>count+baseCount && s.damage>damage+baseDamage && real.every(r=>r.damage!=null)){
+        let n=baseCount,dmg=baseDamage;
+        for(const r of history){
+          if(r.kind==='hit'||r.kind==='ultimate'){n++;dmg+=r.damage;continue;}
+          const a=r.screen;
+          if(!a || a.n<=n || a.dmg<dmg)continue;
+          if(a.confirmed && a.n===n+1 && a.dmg===dmg+a.amount)filled.add(r.id);
+          // Without server events, unclassified jumps can serve as the baseline
+          // for a later exact match. They themselves stay unclassified.
+          if(!real.length || filled.has(r.id)){n=a.n;dmg=a.dmg;}
+        }
+        if(n!==s.actionCount || dmg!==s.damage)filled.clear();
+      }
+      const dirty=new Set();
+      history.forEach((r,i)=>{
+        if(!r.screen && !r.rollup)return;
+        dirty.add(Math.floor(i/size));
+        if(filled.has(r.id)){
+          r.kind='hit';r.damage=r.screen.amount;
+          r.reason=('По подтверждению на экране · '+r.reason.split(' урона · ').at(-1)).slice(0,100);
+        }else if(r.screen && count===s.actionCount && damage===s.damage){
+          r.reason=('Уже учтено · '+r.reason).slice(0,100);
+        }
+        delete r.screen;delete r.rollup;
+      });
+      for(const i of dirty)put(page(s.id,i),history.slice(i*size,(i+1)*size));
     }
     function manual(){human=now()+4500;auto=null;}
     function request(body,context={}){
@@ -473,6 +599,7 @@
             h.session.outcome='timeout';
             h.session.finishedAt=Math.max(h.session.startedAt,h.session.endAt);
           }
+          reconcile(h);
           h.sealed=true;put(k,h);
         }
         if(active?.session.id===h.session.id)active=h;
@@ -510,7 +637,7 @@
       window.addEventListener('pagehide',()=>{disabled=true;clearTimeout(timer);});
       window.addEventListener('pageshow',()=>{disabled=false;later(battle?20000:6000);});
     }
-    return {capture:safe(capture),mark:safe(mark),pump,request:safe(request),manual:safe(manual),
+    return {capture:safe(capture),backfill:safe(backfill),mark:safe(mark),pump,request:safe(request),manual:safe(manual),
       fromDOM:safe(fromDOM),intent:safe(intent),diagnostic:safe(diagnostic),outcome:safe(outcome),
       uncertain:safe(t=>outcome(t,'uncertain')),
       status:()=>!enabled?'Журналу нужен Tampermonkey':localFault?'Ошибка локального журнала':
@@ -578,7 +705,11 @@
           viewer={...viewer,...next};
         }
         function emit(at,events=[],casts=[]) {
-          if(!shared || !at || !viewer.user_id || state?.id===battle && at<state.at)return;
+          if(!shared || !at || !viewer.user_id)return;
+          if(state?.id===battle && at<state.at){
+            journal.backfill(battle,viewer.user_id,events);
+            return;
+          }
           const data={...shared,ok:true,server_time_ms:at,viewer,events,casts,budgetB,
             rank_cooldown_ms:delay,rank_ready_at_ms:rankReady};
           observe(data,++seq);
@@ -586,14 +717,23 @@
         }
         function update(s,team) {
           const b=s?.battle, rev=int(b?.revision), at=int(s?.server_time_ms);
-          if(+b?.id!==battle || !at || !Array.isArray(s.events) || rev<shared?.battle?.revision ||
-             at<shared?.server_time_ms)return;
+          if(+b?.id!==battle || !at || !Array.isArray(s.events))return;
+          if(rev<shared?.battle?.revision || at<shared?.server_time_ms){
+            historyOnly(s);
+            return;
+          }
           shared={...shared,...fields(s,'server_time_ms battle rules features weakness poll_interval_ms')};
           if(s.viewer)privateView(s.viewer,rev);
           estimateB(s);
           if(team && rev>=ownRev)viewer.tactics={...viewer.tactics,...fields(team,'awake_ms')};
           clocks(s);
           emit(at,s.events,s.casts);
+        }
+        // Recover only this viewer's historical events. Never rewind the engine
+        // or alter its clocks, card budget, readiness or outstanding request.
+        function historyOnly(s){
+          if(+s?.battle?.id===battle && viewer.user_id && (!s.viewer || +s.viewer.user_id===+viewer.user_id))
+            journal.backfill(battle,viewer.user_id,s.events);
         }
         const opts=Object.create(config);
         if(typeof config.disconnect==='function')Object.defineProperty(opts,'disconnect',{value:function(){
@@ -604,7 +744,7 @@
           return Reflect.apply(config.disconnect,config,arguments);
         }});
         Object.defineProperty(opts,'frame',{value:function(packet){
-          try { if(!document.hidden)update(packet?.state,packet?.team); } catch {}
+          try { if(!document.hidden)update(packet?.state,packet?.team);else historyOnly(packet?.state); } catch {}
           return Reflect.apply(config.frame,config,arguments);
         }});
         const live=original.call(this,opts);
@@ -1019,9 +1159,9 @@
     const club=Array.from(document.querySelectorAll('a[href*="/clubs/"]')).find(a=>a.textContent.trim()==='Мой клуб');
     return {nick:nick.trim(),clubId:club?.pathname?.match(/^\/clubs\/(\d+)/)?.[1]};
   }
-  const journal=astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.5.2',battle:inBattle,identity:player});
+  const journal=astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.5.3',battle:inBattle,identity:player});
   const preferences=astraPreferences(), autoStart=astraAutoStart();
-  const services=astraServices({version:'1.5.2',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
+  const services=astraServices({version:'1.5.3',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
   if(!inBattle)return;
   const site=typeof unsafeWindow!=='undefined'?unsafeWindow:window;
   const ranks = ['e', 'd', 'c'];
@@ -1763,7 +1903,7 @@
     nextAction=now+Math.max(300,s.current?.cooldown??1000);
     issued++;
     lastMove=move.reason;
-    journal.intent(mode,move,s,pending.time);
+    journal.intent(mode,move,s,pending.time,cfg,blockedUntil);
     control.click();
   }
   function beam(root,s,reason) {
