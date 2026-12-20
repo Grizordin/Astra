@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AnimeSSS — Астра · Автобой PvE
 // @namespace    https://animesss.tv/
-// @version      1.5.3
-// @description  Автобой PvE. При первом входе на каждой версии отправляет в Discord ник, клуб, сайт, версию, IP, страну и User-Agent. Журнал уходит в Cloudflare после боя.
+// @version      1.6.0
+// @description  Автобой PvE и PvP. При первом входе на каждой версии отправляет в Discord ник, клуб, сайт, версию, IP, страну и User-Agent. Журнал и счёт PvP уходят в Cloudflare после боя.
 // @homepageURL  https://github.com/Grizordin/Astra
 // @supportURL   https://github.com/Grizordin/Astra/issues
 // @updateURL    https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.meta.js
@@ -58,6 +58,21 @@
       const parts = [d.core,d.gate,d.shield].map(num).filter(x => x !== null);
       return parts.length ? num(parts.reduce((a,b) => a+b,0)) : null;
     }
+    // The report endpoint accepts a short explanation. Only include numerical
+    // effects from the player's own receipt, never names or free-form game text.
+    function effect(d,meta) {
+      if (d.guard || meta.guard) return 'Щит'+(num(d.amount)!=null?' +'+num(d.amount):'');
+      if (num(d.crystal_loss)!=null || num(d.crystal_blocked)!=null)
+        return 'Кристалл −'+(num(d.crystal_loss)??'?')+' · блок '+(num(d.crystal_blocked)??'?');
+      return d.contest?'За преимущество':'';
+    }
+    function details(...labels) {
+      const pieces=labels.filter(Boolean).flatMap(x=>x.split(' | '));
+      const fact=x=>/^(Щит(?: \+\d+)?$|Кристалл −|За преимущество$)/.test(x);
+      const result=pieces.find(x=>fact(x) && x!=='Щит') || pieces.find(fact);
+      const note=pieces.find(x=>!fact(x));
+      return [result,note].filter(Boolean).join(' | ').slice(0,100);
+    }
     const key = (battle, ts, kind) => 'b'+battle+':'+ts+':'+kind;
     function make(battle, ts, kind, d, meta, method, eventId, castId) {
       const r = rank(d.rank) || rank(meta.rank);
@@ -67,10 +82,10 @@
       return {
         id:key(battle,ts,kind), ts, kind, mode:modes.includes(meta.mode) ? meta.mode : 'unknown',
         method, rank:r, qty:kind === 'cast' || spent > 3 ? 0 : spent, combo,
-        damage:kind === 'hit' || kind === 'ultimate' ? damage(d) : null,
-        power:num(d.power), energy:num(meta.energy) ?? num(d.energy),
+        damage:!d.guard && !meta.guard && (kind === 'hit' || kind === 'ultimate') ? damage(d) : null,
+        power:(d.guard||meta.guard?num(d.amount):null)??num(d.power), energy:num(meta.energy) ?? num(d.energy),
         weak:num(d.weakness_bps) && r ? r : rank(meta.weak),
-        bonus:num(d.weakness_bps) ?? num(d.bonus_bps), reason:reason(meta.reason),
+        bonus:num(d.weakness_bps) ?? num(d.bonus_bps), reason:details(effect(d,meta),reason(meta.reason)),
         resolveAt:positive(d.resolves_at_ms), castId:positive(d.cast_id) || positive(castId),
         eventId:positive(eventId)
       };
@@ -81,7 +96,7 @@
       const rows = [];
       for (const event of data.events) {
         if (positive(event?.user_id) !== viewer || !positive(event.id) || !positive(event.at_ms)) continue;
-        const kind = event.kind === 'set_hero' ? 'hero' : event.kind;
+        const kind = event.kind === 'set_hero' ? 'hero' : event.kind==='hit' && event.data?.guard?'shield':event.kind;
         if (!kinds.includes(kind)) continue;
         const d = event.data || {};
         const method = kind === 'cast' ? 'ultimate' : kind !== 'hit' ? kind :
@@ -96,7 +111,7 @@
       if (!battle || !ts || data.ok !== true || !Object.hasOwn(actions,meta?.action)) return [];
       const method = actions[meta.action], d = data.result || {};
       const kind = method === 'ultimate' ? 'cast' :
-        ['basic','supply','supply_card'].includes(method) ? (d.guard ? 'shield' : 'hit') : method;
+        ['basic','supply','supply_card'].includes(method) ? (d.guard || meta.guard ? 'shield' : 'hit') : method;
       return [make(battle,ts,kind,d,meta,method,data.event_id,data.cast_id)];
     }
 
@@ -111,7 +126,8 @@
         a.ts < b.ts ? a : b.ts < a.ts ? b : other;
       const result = {...hit,mode:meta.mode};
       for (const k of ['power','damage','eventId','castId','resolveAt','bonus']) result[k] ??= a[k] ?? b[k];
-      for (const k of ['weak','reason','combo']) result[k] = meta[k] || other[k];
+      for (const k of ['weak','combo']) result[k] = meta[k] || other[k];
+      result.reason=details(meta.reason,other.reason);
       result.rank ||= other.rank || meta.rank;
       result.qty ||= other.qty || meta.qty;
       result.energy = meta.energy ?? other.energy;
@@ -165,7 +181,7 @@
           if (!cast || (cast.castId && row.castId && cast.castId!==row.castId) ||
               (cast.combo && row.combo && cast.combo!==row.combo)) continue;
           if (cast.mode !== 'unknown') row.mode = cast.mode;
-          row.reason = cast.reason || row.reason;
+          row.reason = details(row.reason,cast.reason);
           row.combo ||= cast.combo;
           row.castId ??= cast.castId;
           row.resolveAt ??= cast.resolveAt;
@@ -319,6 +335,7 @@
       }
       update(incoming);
     }
+    let lastBoard=null;
     function capture(data,meta){
       if(!battle||!data?.ok)return;
       const b=data.battle, v=data.viewer, at=nn(data.server_time_ms);
@@ -331,7 +348,9 @@
         }
         return;
       }
-      if(b.mode!=='pve' || !nn(b.id) || v.spectator || v.side==='defend' || v.joined===false)return;
+      const pvp=b.mode==='pvp';
+      if(!nn(b.id) || v.spectator || v.joined===false ||
+         (pvp ? v.joined!==true || !['attack','defend'].includes(v.side) : b.mode!=='pve'||v.side==='defend'))return;
       const outcome=terminal.includes(b.status)?b.status:'';
       if(!outcome && b.status!=='battle')return;
       const endAt=nn(b.ends_at_ms)||snap?.endAt;
@@ -340,6 +359,19 @@
         deadline:now()+Math.max(0,endAt-at)+15000,clubId:nn(v.club_id),damage:nn(v.damage),
         actionCount:nn(v.action_count),spent:{c:nn(v.spent_c),d:nn(v.spent_d),e:nn(v.spent_e)}};
       const incoming=fmt.fromState(data);
+      if(pvp && (!snap || snap.battleId!==+b.id || at>=snap.at) &&
+         (!lastBoard || lastBoard.id!==+b.id || at-lastBoard.at>=15000 || (outcome && !lastBoard.outcome))){
+        const values=[b.attack_hp,b.hp,...[0,1].map(i=>Array.isArray(data.lanes)?data.lanes.find(x=>x?.id===i)?.shield:null),
+          data.teams?.attack?.total_damage,data.teams?.defend?.total_damage].map(n=>nn(n)??'-');
+        const label='PvP '+v.side+' · HP '+values.slice(0,2).join('/')+' · щит '+values.slice(2,4).join('/')+
+          ' · урон '+values.slice(4).join('/')+(outcome?' · итог':'');
+        next.board={id:'m:'+at+':board',ts:at,kind:'attempt',mode:'unknown',
+          method:'unknown',qty:0,reason:label.slice(0,100)};
+        if(active && !active.sealed && active.session.battleId===+b.id){
+          if(lastBoard?.label!==label)incoming.push(next.board);
+          lastBoard={id:+b.id,at,outcome,label};
+        }
+      }
       if(snap?.battleId===+b.id && (at<snap.at || snap.outcome && !outcome)){
         // Delayed batches may fill a gap even when their aggregate state is obsolete.
         if(active && !active.sealed && incoming.length && chooseIdentity().nick===active.session.nick)
@@ -408,7 +440,9 @@
       if(!battle)return;
       if(kind==='start'){
         armed=true;
-        update(snap?.recent||[]);
+        const initial=snap?.board;
+        update([...(snap?.recent||[]),...(initial?[initial]:[])]);
+        if(initial)lastBoard={id:snap.battleId,at:snap.at,label:initial.reason};
       }
       if(!active||active.sealed)return;
       if(kind==='stop' && latest && !latest.logged)outcome(latest.issuedAt,'uncertain');
@@ -541,7 +575,7 @@
       const kind=action==='battle_basic'?'beam':action.includes('supply')?'card':action.slice(7);
       const rank=String(body.get('rank')||'').toLowerCase(), qty=nn(body.get('quantity'))||0;
       const combo=kind==='ultimate'?context.slots:kind==='slots'?body.get('recipe'):'';
-      const meta={action,rank,qty,combo,mode:human>=now()?'manual':'unknown',energy:context.energy,weak:context.weak};
+      const meta={action,rank,qty,combo,guard:+body.get('protect')===1,mode:human>=now()?'manual':'unknown',energy:context.energy,weak:context.weak};
       if(auto && auto.until>=now() && auto.kind===kind &&
           (!rank||!auto.rank||auto.rank===rank) && (!qty||!auto.qty||auto.qty===qty)){
         Object.assign(meta,{issuedAt:auto.issuedAt,mode:auto.mode,reason:auto.reason,weak:auto.weak,energy:auto.energy,
@@ -694,8 +728,8 @@
         function privateView(v,revision) {
           if(!v || revision<ownRev || viewer.user_id && v.user_id && v.user_id!==viewer.user_id)return;
           ownRev=revision;
-          const next=fields(v,'user_id club_id joined no_hero spectator side ready_at_ms ultimate_ready_at_ms energy damage action_count spent_e spent_d spent_c spent_b');
-          if ('hero' in v) next.hero=fields(v.hero,'attack_bonus_bps strike_power');
+        const next=fields(v,'user_id club_id joined no_hero spectator side lane_no ready_at_ms ultimate_ready_at_ms energy damage action_count spent_e spent_d spent_c spent_b');
+        if ('hero' in v) next.hero=fields(v.hero,'attack_bonus_bps strike_power defense_bonus_bps shield_power');
           if (v.tactics) next.tactics=fields(v.tactics,'awake_ms');
           if (v.inventory){
             const inv=v.inventory;
@@ -723,6 +757,10 @@
             return;
           }
           shared={...shared,...fields(s,'server_time_ms battle rules features weakness poll_interval_ms')};
+        if(b.mode==='pvp'){
+          if(s.teams)shared.teams={attack:fields(s.teams.attack,'total_damage'),defend:fields(s.teams.defend,'total_damage')};
+          if(Array.isArray(s.lanes))shared.lanes=s.lanes.slice(0,3).map(l=>fields(l,'id shield'));
+        }
           if(s.viewer)privateView(s.viewer,rev);
           estimateB(s);
           if(team && rev>=ownRev)viewer.tactics={...viewer.tactics,...fields(team,'awake_ms')};
@@ -761,7 +799,7 @@
               reservation=check?.reservation;
             }
             else if(action!=='battle_state'){
-              const allowed={action,battle_id:battle,...fields(args,'rank quantity recipe')};
+              const allowed={action,battle_id:battle,...fields(args,'rank quantity recipe protect')};
               if(action==='battle_ultimate' && allowed.rank==='b' && budgetB!==null){
                 reservation={before:budgetB,held:reservedB};
                 reservedB=budgetB+=3;
@@ -947,7 +985,7 @@
         button.title=remote?'Доступна версия '+remote:'Проверить обновление. Проверка перед боем в 19:50 МСК';
         button.onclick=remote?install:()=>check(true);
       }
-      if(!remote || panel || !document.body || dismissed===remote){
+      if(!remote || panel || inBattle || !document.body || dismissed===remote){
         host?.remove();host=null;return;
       }
       if(!host){
@@ -1035,17 +1073,35 @@
       catch{problem='Не удалось сохранить состояние в Tampermonkey.';return false;}
     }
     function info(root,s){
-      const header=$(document,'[data-cw-header][data-battle-id="'+s.ident+'"]');
+      const header=$(document,'[data-cw-header][data-battle-id="'+s.ident+'"],[data-cw-server-clock][data-battle-id="'+s.ident+'"]');
       const known=state?.id===s.ident?state:null;
-      const at=known?.start || int(header?.dataset.start);
-      const end=known?.end || int(header?.dataset.end);
+      let at=known?.start || int(header?.dataset.start);
+      let end=known?.end || int(header?.dataset.end);
+      // In the app the header can be absent or point to a different battle.
+      // Trust a Moscow rule only when the arena's own timer agrees with it.
+      if((!at || !end) && /20:00\s*[–—-]\s*20:10\s*\(Europe\/Moscow\)/.test(text($(root,'[data-rule-times]')))){
+        const left=parseTime(root);
+        if(left!=null && ['scheduled','battle'].includes(s.phase)){
+          const estimate=s.at+left*1000-(s.phase==='battle'?600000:0);
+          const target=Math.round((estimate-61200000)/86400000)*86400000+61200000;
+          if(Math.abs(estimate-target)<90000 && (!at || at===target) && (!end || end===target+600000)){
+            at=target;end=target+600000;
+          }
+        }
+      }
       const who=root.dataset.userId || player().nick;
+      const type=root.dataset.battleMode||known?.mode;
+      const role=s.side||known?.side||header?.dataset.duty;
       if(!s.ident || !who || !at || !end || end<=at || root.dataset.mode==='preview' ||
-         (root.dataset.battleMode || known?.mode)!=='pve' || root.dataset.spectator==='true' ||
-         known?.spectator || known?.side==='defend' || routeId && routeId!==s.ident)return null;
-      return {id:s.ident,at,end,who:String(who),mode};
+         root.dataset.spectator==='true' || known?.spectator || routeId && routeId!==s.ident ||
+         (known?.mode && known.mode!==type) ||
+         (type==='pvp' ? !s.pvp || !['attack','defend'].includes(role) ||
+           (s.phase!=='scheduled' && !!s.view.fault) : type!=='pve' || known?.side==='defend'))return null;
+      return {id:s.ident,at,end,who:String(who),mode,role:s.pvp?role:'pve'};
     }
-    const same=(a,b)=>!!(a && b && a.id===b.id && a.at===b.at && a.who===b.who);
+    const same=(a,b)=>!!(a && b && a.id===b.id && a.at===b.at && a.who===b.who &&
+      (a.role||'pve')===(b.role||'pve'));
+    const intent=id=>({shield:arena()?.dataset.guarding==='true',guardSpend:guardPermit===id});
     const held=p=>p?.owner && p.owner!==owner && p.until>clock();
     function cancel(){
       const p=planned;
@@ -1071,7 +1127,7 @@
         const root=arena(), s=root && read(root), plan=s && info(root,s);
         if(!plan || plan.at%86400000!==17*3600000 || s.phase!=='scheduled' || s.terminal ||
            s.at>=plan.end || !saveOptions()){box.checked=false;return;}
-        savePlan({...plan,bbb:cfg.quickCombo==='bbb'});
+        savePlan({...plan,...intent(plan.id),bbb:cfg.quickCombo==='bbb'});
         schedule(0);
       };
     }
@@ -1079,13 +1135,13 @@
       if(!owned)return true;
       const saved=get(active);
       if(!same(saved,owned) || saved.owner!==owner)return false;
-      owned={...owned,...extra,mode,bbb:cfg.quickCombo==='bbb',until:clock()+8000};
+      owned={...owned,...extra,...intent(owned.id),mode,bbb:cfg.quickCombo==='bbb',until:clock()+8000};
       heartbeat=clock()+2000;
       return put(active,owned);
     }
     function changed(){
       if(owned)refresh();
-      else if(planned && same(planned,get(scheduled)))savePlan({...planned,mode,bbb:cfg.quickCombo==='bbb'});
+      else if(planned && same(planned,get(scheduled)))savePlan({...planned,...intent(planned.id),mode,bbb:cfg.quickCombo==='bbb'});
     }
     function claim(root,s,resume){
       const here=info(root,s), previous=get(active);
@@ -1093,7 +1149,7 @@
       if(!here)return !resume;
       if(held(previous) && same(previous,here))return false;
       const continuing=same(previous,here);
-      const next={...here,owner,until:clock()+8000,bbb:cfg.quickCombo==='bbb',
+      const next={...here,...intent(here.id),owner,until:clock()+8000,bbb:cfg.quickCombo==='bbb',
         guard:continuing?previous.guard:null};
       if(!put(active,next))return !resume;
       if(get(active)?.owner!==owner)return false;
@@ -1130,12 +1186,19 @@
       box.parentElement.hidden=s.phase!=='scheduled' || resume;
       box.disabled=!here || here.at%86400000!==17*3600000 || s.terminal || checking;
       box.checked=!!saved && !resume;
-      if(!saved){planned=null;tip.textContent=problem;return;}
+      if(!saved){
+        planned=null;
+        tip.textContent=problem || (s.phase==='scheduled' && box.disabled ?
+          root.dataset.spectator==='true'?'Наблюдение · автостарт недоступен':
+          !here?'Жду время и сторону этого боя':checking?'Проверяю карты':'Автостарт доступен для боя на 20:00 МСК':'');
+        return;
+      }
       if(held(saved)){
         planned=null;tip.textContent='Автобой работает в другой вкладке.';retryAt=s.time+1500;return;
       }
       if(!same(planned,saved) || planned.mode!==saved.mode || planned.bbb!==saved.bbb){
         planned=saved;mode=saved.mode;cfg=loadOptions(mode);
+        if(s.pvp)guardPermit=saved.guardSpend?here.id:null;
         if(saved.bbb && !s.terminal)cfg.quickCombo='bbb';
         updateOptions();
       }
@@ -1145,6 +1208,12 @@
       if(s.at<here.at || s.phase!=='battle' || s.safety || !joined || document.hidden ||
          anyModal() || checking || !s.ready || (root.dataset.screen && root.dataset.screen!=='battle'))return;
       retryAt=s.time+1200;
+      if(s.pvp && resume && saved.shield && !s.guarding){
+        const guard=$(root,'[data-intent="guard"]');
+        tip.textContent='Возобновление · жду режим «Щит»';
+        if(s.view.home && enabled(guard))guard.click();
+        return;
+      }
       start(true);
     }
     return {attach,tick,changed,cancel,claim,valid,leave,armed:()=>!!planned,
@@ -1159,9 +1228,9 @@
     const club=Array.from(document.querySelectorAll('a[href*="/clubs/"]')).find(a=>a.textContent.trim()==='Мой клуб');
     return {nick:nick.trim(),clubId:club?.pathname?.match(/^\/clubs\/(\d+)/)?.[1]};
   }
-  const journal=astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.5.3',battle:inBattle,identity:player});
+  const journal=astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.6.0',battle:inBattle,identity:player});
   const preferences=astraPreferences(), autoStart=astraAutoStart();
-  const services=astraServices({version:'1.5.3',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
+  const services=astraServices({version:'1.6.0',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
   if(!inBattle)return;
   const site=typeof unsafeWindow!=='undefined'?unsafeWindow:window;
   const ranks = ['e', 'd', 'c'];
@@ -1170,6 +1239,7 @@
   const quickArena = root => root?.dataset.quickRank === 'true' ||
     (root?.dataset.quickRank !== 'false' && !!root?.querySelector('[data-war-ranks]:not([hidden]) [data-war-rank]'));
   function effective(s, options) {
+    if (s.guarding && !s.guardSpend) return {...options,ult:false,combo:'',weakOnly:false};
     if (!s.quick) return options;
     const combo=options.quickCombo;
     const ult=quickOptions.includes(combo) && combo!=='off';
@@ -1219,6 +1289,21 @@
 
   // Pure decision logic. Rates are HP per second, not numbers of button presses.
   function paceFor(s, history, margin) {
+    if (s.pvp) {
+      if (!Number.isFinite(s.lead) || !(s.left>0)) return null;
+      // A tie favours the owner. Estimate the change of the lead, not raw damage:
+      // shields absorb attacks, and either team can change its tactics.
+      const first=history[0], last=history.at(-1);
+      const span=first && last ? (last.at-first.at)/1000 : 0;
+      const team=span>=5 && Number.isFinite(first.lead) ? (s.lead-first.lead)/span : null;
+      const horizon=Math.min(Math.max(1,s.left),Math.max(5,margin));
+      const gap=(s.side==='attack'?1:0)-s.lead;
+      const goal=Math.max(0,gap/horizon);
+      const falling=Math.max(0,-(team||0));
+      const need=gap>0 && s.left<=margin+3 ? Infinity :
+        gap+falling*horizon>0 ? Math.max(0,gap/horizon+falling) : 0;
+      return {team,goal,gap,need};
+    }
     if (!(s.hp > 0 && s.maxHP >= s.hp && s.left > 0 && s.duration > 0)) return null;
     const time = Math.max(1, s.left - margin);
     const goal = s.hp / time;
@@ -1267,6 +1352,7 @@
   function decide(s, mode, cfg) {
     cfg=effective(s,cfg);
     const free = (reason) => ({kind:'beam',reason});
+    if (s.guarding && !s.guardSpend) return free('Бесплатный щит');
     const pace = mode === 'pace' ? s.pace : null;
     const beam = s.beam * (s.awake ? 1.5 : 1) * s.multiplier;
     const needed = pace ? pace.need * s.interval : 0;
@@ -1319,14 +1405,24 @@
     if (!state || state.id !== +b.id) { laneUntil = buffUntil = 0; }
     if (state?.id === +b.id && number(state.revision) != null && number(b.revision) != null && +b.revision < state.revision) return;
     const lock = bounded(u.lane_lock_ms,0,60000,8000);
+    const pvp=b.mode==='pvp';
+    const sameLane=(x,club)=>{
+      if (!pvp) return true;
+      const side=x?.side || (club && +club===+b.attacker_club_id?'attack':
+        club && +club===+b.defender_club_id?'defend':'');
+      const lane=int(x?.lane_no??x?.lane);
+      return side===v.side && lane!=null && lane===int(v.lane_no);
+    };
     for (const c of Array.isArray(data.casts) ? data.casts : []) {
+      if (pvp) continue; // Native PvP control already locks a preparing ally, including cancellation.
       const at = number(c?.resolves_at_ms);
       if (at && at > stamp && at-stamp <= 15000) laneUntil=Math.max(laneUntil,at+lock);
     }
     for (const e of Array.isArray(data.events) ? data.events : []) {
+      if (!sameLane(e?.data,e?.club_id)) continue;
       const at=number(e?.at_ms);
       if (!at || at+60000<stamp || at>stamp+15000) continue;
-      if (e.kind==='cast' && number(e.data?.resolves_at_ms)) laneUntil=Math.max(laneUntil,+e.data.resolves_at_ms+lock);
+      if (!pvp && e.kind==='cast' && number(e.data?.resolves_at_ms)) laneUntil=Math.max(laneUntil,+e.data.resolves_at_ms+lock);
       if (e.kind==='ultimate') {
         laneUntil=Math.max(laneUntil,at+lock);
         if(e.data?.combo==='support') buffUntil=Math.max(buffUntil,at+bounded(u.buff_ms,0,30000,6000));
@@ -1353,6 +1449,11 @@
       id:+b.id, at:stamp, seen:clock(), revision:number(b.revision), phase:b.status, mode:b.mode,
       joined:v.joined, spectator:v.spectator, side:v.side, duration:number(b.ends_at_ms)-number(b.starts_at_ms),
       start:number(b.starts_at_ms), end:number(b.ends_at_ms), hp:number(b.hp), maxHP:number(b.max_hp),
+      attackHP:number(b.attack_hp),duel:b.duel_damage,crystal:b.crystal,
+      attackScore:number(data.teams?.attack?.total_damage),defendScore:number(data.teams?.defend?.total_damage),
+      shields:[0,1].map(i=>number(Array.isArray(data.lanes)?data.lanes.find(x=>x?.id===i)?.shield:null)),
+      shieldPower:number(v.hero?.shield_power), guardPower:byRank(r=>(number(rules.rank_power?.[r])||defaultPower[r])*(1+(number(v.hero?.defense_bonus_bps)||0)/10000)),
+      guardCast:bounded(u.defense_cast_ms,0,15000,2400),
       ready:number(v.ready_at_ms), ultReady:number(v.ultimate_ready_at_ms), charge:number(v.energy),
       spent, counts, damage:number(v.damage), actionCount:int(v.action_count), noHero:v.no_hero===true,
       budgetB:int(data.budgetB),
@@ -1438,6 +1539,11 @@
     open:/^колода$/i, close:/^вернуться в бой$/i, restore:/^повторить\s+[edc]{3}$/i, batch:/^подготовить серию$/i
   };
   function button(root,kind) {
+    if (root?.dataset.battleMode==='pvp' && root.dataset.guarding==='true' &&
+        ['beam','supply','ultimate'].includes(kind)) {
+      const control=$(root,'button[data-'+(kind==='beam'?'basic':kind)+']');
+      return visible(control)?control:null;
+    }
     const match = el => !/щит|защитить|поставить|ремонт|заплатить/i.test([text(el),el.title,el.getAttribute('aria-label')].join(' '));
     const main=$$(root,buttonSelectors[kind]).find(el=>visible(el)&&match(el));
     if(main) return main;
@@ -1474,6 +1580,7 @@
     return d.battleStatus || (/бой ид[её]т/i.test(status)?'battle':/назначен/i.test(status)?'scheduled':'');
   }
   function weakAt(root,live,at) {
+    if (root?.dataset.guarding==='true') return ['',1];
     const w=live?.weak;
     if (w) {
       const elapsed=at-w.first;
@@ -1481,7 +1588,8 @@
         return [w.cycle[Math.floor(elapsed/w.period)%w.cycle.length],w.factor];
       return ['',1];
     }
-    const field=$(root,'.cw-elements[data-active=true]:not([hidden]) [data-weak-side=defend]');
+    const side=live?.side || positionSide(root);
+    const field=$(root,'.cw-elements[data-active=true]:not([hidden]) [data-weak-side='+(side==='defend'?'attack':'defend')+']');
     const value=lowerRank(field?.dataset.element);
     if (value && !field.closest('[hidden]')) {
       const percent=text($(root,'[data-weak-clock]')).match(/\+(\d+)%/);
@@ -1614,10 +1722,41 @@
       schedule(0);
     }
   }
+  let guardPermit=null, fightRole='', lastGuard=null;
+  function positionSide(root) {
+    const value=text($(root,'[data-position]'))||text($(root,'[data-board-view]'));
+    return /^Вы в защите$/i.test(value)?'defend':/^Вы в атаке$/i.test(value)?'attack':'';
+  }
+  function pvpView(root,live) {
+    const d=root.dataset, label=positionSide(root), side=live?.side||label;
+    const siege=d.siege, pair=siege==='pair', single=siege==='single';
+    const guarding=d.guarding==='true', home=pair || (single && side==='defend');
+    const bar=team=>$(root,'[data-home="'+team+'"]');
+    const hp=team=>int($(bar(team),'.cg-track')?.getAttribute('aria-valuenow'));
+    const a=live?.attackHP??hp('attack'), b=live?.hp??hp('defend');
+    const attackScore=live?.attackScore??readCount(text($(root,'[data-score-a]')));
+    const defendScore=live?.defendScore??readCount(text($(root,'[data-score-d]')));
+    const lead=pair ? (a!=null && b!=null?a-b:null) :
+      attackScore!=null && defendScore!=null?attackScore-defendScore:null;
+    const broken=team=>bar(team)?.dataset.broken==='true';
+    const ended=(pair && (a===0 || broken('attack'))) || ((pair||single) && (b===0 || broken('defend')));
+    const intent=guarding?'guard':'strike';
+    const mismatch=home && $(root,'[data-intent="'+intent+'"]')?.getAttribute('aria-pressed')!=='true';
+    const fault=d.duel!=='true' || live?.duel===false || !['classic','pair','single'].includes(siege) ||
+      (live?.crystal!=null && !!live.crystal!==(pair||single)) ? 'Жду подтверждения формата PvP' :
+      !['attack','defend'].includes(side) || (label && label!==side) || (live ? live.joined!==true : !label) ?
+      'Вступите в PvP и дождитесь подтверждения стороны' :
+      (guarding && !home) || mismatch ? 'Проверяю выбор удара или щита' : '';
+    return {side,siege,home,guarding,ended,fault,attackHP:a,defendHP:b,
+      lead:lead==null?null:side==='defend'?-lead:lead};
+  }
   function read(root) {
     const time=clock(), d=root.dataset, ident=activeID(root);
     const live=state && state.id===ident && time-state.seen<=state.stale ? state : null;
     const prior=state?.id===ident?state:null;
+    const pvp=d.battleMode==='pvp';
+    const view=pvp?pvpView(root,live):null;
+    const guarding=!!view?.guarding, guardSpend=!!ident && guardPermit===ident;
     const at=prior ? prior.at+Math.max(0,time-prior.seen) : time;
     const phase=labelsOf(root)||live?.phase;
     const seconds=parseTime(root);
@@ -1630,7 +1769,8 @@
     const mine=live?.damage ?? readCount(text($(root,'[data-contribution]')));
     const ownCount=live?.actionCount ?? readCount(text($(root,'[data-actions]')));
     const terminal=['cancelled','finished','settling','ended'].includes(phase) ||
-      ['finished','cancelled','settling'].includes(live?.phase) || (phase==='battle' && (hp===0 || (live?.end && left<=0)));
+      ['finished','cancelled','settling'].includes(live?.phase) ||
+      (phase==='battle' && ((pvp?view.ended:hp===0) || (live?.end && left<=0)));
     const readyText=text($(root,'[data-ready]')) || text($(root,'[data-quick-status]'));
     const noHeartbeat=seconds!=null && time-tickAt>7000;
     const errorFlag=!!$(root,'[data-connection][data-error="true"]');
@@ -1655,8 +1795,10 @@
     const verifiedPhase=d.battleMode||live?.mode||(/зачистка/i.test(text($(root,'[data-location-kind]')))?'pve':'');
     const safety = d.mode==='preview' || !ident || (routeId && ident!==routeId) || (state&&state.id!==ident) ? 'Другая или учебная арена' :
       terminal ? 'Бой завершён' :
-      verifiedPhase && verifiedPhase!=='pve' || live?.mode && live.mode!=='pve' || d.guarding==='true' || live?.side==='defend' ? 'Только атака PvE' :
       d.spectator==='true' || live?.spectator || /наблюдение/i.test(readyText) ? 'Режим наблюдения' :
+      live?.mode && live.mode!==verifiedPhase || !pvp && (verifiedPhase && verifiedPhase!=='pve' || d.guarding==='true' || live?.side==='defend') ? 'Проверяю тип боя' :
+      pvp && view.fault ? view.fault :
+      pvp && prior && !live ? 'Жду свежих данных PvP' :
       !verifiedPhase ? 'Проверяю режим PvE' :
       phase!=='battle' || live?.phase && live.phase!=='battle' ? 'Ожидание начала боя' :
       live?.joined===false || (visible(enlist) && !noHero) || /выберите .*героя|вступите в бой/i.test(readyText) ? 'Вступите в бой и выберите героя' :
@@ -1712,13 +1854,14 @@
       if (match) pressure=1+Number(match[1])/100;
     }
     const lane=$$(root,'[data-cast-banner] .cw-ult').filter(visible);
-    if (lane.some(el=>!el.classList.contains('cw-resolved'))) laneDOM=time+(live?.lock??8000);
-    const casting=lane.some(el=>!el.classList.contains('cw-resolved'));
+    const casting=!pvp && lane.some(el=>!el.classList.contains('cw-resolved'));
+    if (casting) laneDOM=time+(live?.lock??8000);
     const laneFree=(!current || at>=laneUntil) && time>=laneDOM && !casting;
     const rejected=ultAlert || caption==='Отказ';
     const ultDelay=rejected?'Отказ':/^(Команда|Союзник|Ранг|Личный|Проверка)$/.test(caption)?caption:'';
+    const castMs=(guarding?current?.guardCast:current?.cast)??2400;
     const canUlt=!!energy && !rejected && slotsAgree && !blocked('ult') && current?.ultAllowed!==false &&
-      (left==null || left>(current?.cast??2400)/1000+.45) &&
+      (left==null || left>castMs/1000+.45) &&
       (!current?.ultReady || at>=current.ultReady) && (!lastUlt || time-lastUlt>=3000);
     const basic=button(root,'beam');
     const ready=(d.actionReady==='true' || (d.actionReady==null && (/готов к бою/i.test(readyText) || enabled(basic)))) &&
@@ -1727,15 +1870,17 @@
       !!$(root,'[data-use-batch],.pw-reserve details button') && !!$(root,'[data-batch-quantity],.pw-reserve details input');
     const hand=hands(root).map(rankList);
     const s={time,at,ident,phase,safety,terminal,ready,badConnection,charge,slots,stock,spent,reported,open,mine,ownCount,
-      quick,quickStock,rankDelay,cooling,noHero,
+      quick,quickStock,rankDelay,cooling,noHero,pvp,side:view?.side,view,guarding,guardSpend,castMs,lead:view?.lead,
       hp,maxHP,left,duration,weak,weakFactor,canUlt,ultDelay,ultReady:!rejected && laneFree && enabled(energy) && charge>=100,
       canRefill:!blocked('load') && !!button(root,'open'),laneFree, current, hand,batch,
-      awake:basic?.dataset.awake==='true' || at<current?.awakeUntil, beam:noHero?0:current?.beam||240,
-      multiplier:pressure*(current && at<buffUntil?current.support:1),power:current?.power||defaultPower,
+      awake:!guarding && (basic?.dataset.awake==='true' || at<current?.awakeUntil),
+      beam:noHero?0:(guarding?current?.shieldPower:current?.beam)||240,
+      multiplier:guarding?1:pressure*(current && at<buffUntil?current.support:1),
+      power:(guarding?current?.guardPower:current?.power)||defaultPower,
       maxBatch:current?.maxBatch??bounded($(root,'[data-batch-quantity]')?.max,1,3,3),interval:Math.max((current?.cooldown??1000)/1000,cadence)};
     if (current?.cardsAllowed===false || blocked('cards')) { s.batch=false;s.hand=[]; }
-    if (running && !safety && hp!=null && (!history.length || time-history.at(-1).at>=800)) {
-      history.push({at:time,hp,mine});
+    if (running && !safety && (pvp?s.lead!=null:hp!=null) && (!history.length || time-history.at(-1).at>=800)) {
+      history.push({at:time,hp,mine,lead:s.lead});
       history=history.filter(item=>time-item.at<=20000);
     }
     s.pace=paceFor(s,history,cfg.margin);
@@ -1875,11 +2020,14 @@
   function selectionOK(root,move) {
     const el=button(root,'supply');
     if (move.count===1 && visible($(root,'[data-clear-copy]')) && !/^серия/i.test(text($(root,'[data-supply-power]')))) return false;
-    const shown=text(el).match(/^ударить\s*[·×:—-]?\s*(\d+)\s*([cde])(?:\s|$)/i);
+    const guard=root.dataset.guarding==='true';
+    const verb=guard?/^поставить щит/i:root.dataset.battleMode==='pvp'?/^(ударить|дать отпор)/i:/^ударить/i;
+    if (!verb.test(text(el))) return false;
+    const shown=text(el).replace(verb,'').match(/^\s*[·×:—-]?\s*(\d+)\s*([cde])(?:\s|$)/i);
     const sel=$(root,'[data-supply-rank]'), qty=$(root,'[data-quantity]');
     if (sel && lowerRank(sel.value)!==move.rank || qty && +qty.value!==move.count) return false;
     if (shown) return +shown[1]===move.count && lowerRank(shown[2])===move.rank;
-    if (!sel || !qty || !el?.hasAttribute('data-supply') || !/^ударить/i.test(text(el))) return false;
+    if (!sel || !qty || !el?.hasAttribute('data-supply')) return false;
     return /^серия/i.test(text($(root,'[data-supply-power]'))) ||
       (move.count===1 && hands(root).some(b=>b.getAttribute('aria-pressed')==='true' && rankList(b)===move.rank));
   }
@@ -1887,28 +2035,34 @@
     if (!running || pending || !enabled(control) || document.hidden || !root.isConnected ||
         s.ident!==fight || anyModal() || clock()<nextAction || root.dataset.actionReady==='false') return;
     if (lifecycle && !lifecycle.canFire()) return;
+    if (s.pvp) {
+      const check=pvpView(root,s.current);
+      if (root.dataset.battleMode!=='pvp' || root.dataset.spectator==='true' ||
+          check.fault || check.ended || check.side!==s.side || check.guarding!==s.guarding ||
+          (check.guarding && move.kind!=='beam' && guardPermit!==fight)) return;
+    } else if (root.dataset.battleMode==='pvp' || root.dataset.guarding==='true') return;
     const now=clock(), previous={...committed}, priorUsed=inventoryCheck && {...inventoryCheck.used};
     for (const r of stockRanks) {
       const n=move.kind==='ultimate'?move.combo.split(r).length-1:move.rank===r?move.count:0;
       if (!n) continue;
-      if (s.rankDelay) waitFor('rank-'+r,s.rankDelay+(move.kind==='ultimate'?(s.current?.cast??2400):0));
+      if (s.rankDelay) waitFor('rank-'+r,s.rankDelay+(move.kind==='ultimate'?s.castMs:0));
       if (s.open[r]!=null && inventoryCheck) inventoryCheck.used[r]=inventoryCheck.counts[r]-s.open[r]+n;
       committed[r]={floor:s.spent[r]==null ? committed[r]?.floor : s.spent[r]+n,
         cap:s.stock[r]==null ? committed[r]?.cap : Math.max(0,s.stock[r]-n)};
     }
     if (move.kind!=='beam') lifecycle?.checkpoint({until:now+(move.kind==='ultimate'?45000:15000),
       ult:move.kind==='ultimate',holds:committed});
-    pending={...move, time:now, previous,priorUsed, countBefore:s.ownCount, readyBefore:s.current?.ready,
+    pending={...move, time:now, previous,priorUsed, castMs:s.castMs, countBefore:s.ownCount, readyBefore:s.current?.ready,
       chargeBefore:s.charge};
     nextAction=now+Math.max(300,s.current?.cooldown??1000);
     issued++;
-    lastMove=move.reason;
+    lastMove=(s.guarding?'Щит · ':'')+move.reason;
     journal.intent(mode,move,s,pending.time,cfg,blockedUntil);
     control.click();
   }
   function beam(root,s,reason) {
     const el=button(root,'beam');
-    if (!enabled(el)) { note='Луч SSS пока недоступен'; return; }
+    if (!enabled(el)) { note=s.guarding?'Щит SSS пока недоступен':'Луч SSS пока недоступен'; return; }
     fire(root,s,{kind:'beam',reason:(s.awake?'SSS ×1,5':'SSS')+(reason?' · '+reason:'')},el);
   }
   function play(root,s,move) {
@@ -1957,7 +2111,7 @@
     if (casting || readyMoved || countMoved || p.outcome==='accepted') {
       if (p.kind==='ultimate') {
         lastUlt=s.time;
-        laneDOM=Math.max(laneDOM,p.time+(s.current?.cast??2400)+(s.current?.lock??8000));
+        laneDOM=Math.max(laneDOM,p.time+p.castMs+(s.current?.lock??8000));
         // If the receipt preceded the energy update, do not cast again on stale charge.
         if (!casting) waitFor('ult',s.current?.ultCooldown||45000);
       } else {
@@ -2031,11 +2185,14 @@
           (lifecycle && !lifecycle.claim(current,fresh,resume)))
         return stop('Ожидание активной вкладки и готовности арены',true);
       fight=id;
+      fightRole=fresh.pvp?fresh.side:'pve';
+      lastGuard=fresh.guarding;
       starting=false;
       running=true;
       journal.fromDOM(fresh);
       const selected=effective(fresh,cfg);
-      journal.mark(mode,'start',{combo:selected.ult?selected.combo:'',reason:(resume?'Автостарт · ':'')+(selected.ult?'Ульта '+selected.combo.toUpperCase():'Без ульты')});
+      const context=fresh.pvp?'PvP '+fresh.side+' · '+fresh.view.siege+' · '+(fresh.guarding?'Щит':'Удар')+' · ':'';
+      journal.mark(mode,'start',{combo:selected.ult?selected.combo:'',reason:context+(resume?'Автостарт · ':'')+(selected.ult?'Ульта '+selected.combo.toUpperCase():'Без ульты')});
       history=[];
       cadence=1.25;
       lastShot=issued=0;
@@ -2057,6 +2214,7 @@
     if (s.terminal) return stop('Бой завершён');
     if (!s.ident) return pauseFor('Жду данных арены');
     if (fight!==s.ident) return stop('Арена сменилась');
+    if (!s.safety && fightRole!==(s.pvp?s.side:'pve')) return stop('Сменилась сторона боя');
     if (lifecycle && !lifecycle.valid(root,s)) return stop('Сменилась вкладка или учётная запись',true);
     if (s.safety) {
       if (job && s.time-job.start>10000) cancelJob('Подготовка прервана');
@@ -2073,6 +2231,14 @@
       return;
     }
     if (s.time<manualUntil) return pauseFor('Ручное действие · скоро продолжу');
+    if (lastGuard!==s.guarding) {
+      lastGuard=s.guarding;
+      if (job) closeOurDeck();
+      lifecycle?.changed();
+      records?.diagnostic(mode,s.guarding?'PvP · Щит':'PvP · Удар');
+      history=[];
+      return;
+    }
     if (s.time<resumeAt) return;
     if (!job && ((root.dataset.screen && root.dataset.screen!=='battle') || anyModal()))
       return pauseFor('Пауза · вернитесь на арену');
@@ -2104,6 +2270,11 @@
         if (running) pauseFor('Жду возвращения арены');
         return;
       }
+      // Before the first game render both legacy and quick-rank controls exist.
+      // Wait for the site's choice instead of briefly showing a different setup.
+      if (!ui && root.dataset.mode==='server' && (!root.dataset.battleMode ||
+          !labelsOf(root) || (root.dataset.quickRank==null && $(root,'[data-war-ranks]') &&
+          root.dataset.actionReady==null))) return;
       if (!ui) mount();
       else placePanel(root,ui.host);
       const s=read(root);
@@ -2177,7 +2348,7 @@
     for (const el of $$(ui,'[data-rank]')) el.value=cfg[el.dataset.field][el.dataset.rank]??'';
     updateWarning();
   }
-  let displayedQuick=null;
+  let displayedQuick=null, displayedGuard=false;
   function updateWarning(quick=quickArena(arena())) {
     displayedQuick=quick;
     for (const el of $$(ui,'[data-legacy]')) el.hidden=quick;
@@ -2229,6 +2400,17 @@
     setText('[data-status]',running?(note||'Идёт бой'):starting?'Проверяю вкладки':s?.safety||note||'Ручной запуск · Esc для остановки');
     setText('[data-last]',lastMove==='Ещё нет действий'?'—':lastMove);
     if (!s) return;
+    $(ui,'[data-pvp]').hidden=!s.pvp;
+    if (s.pvp) {
+      const side=s.side==='attack'?'Атака':s.side==='defend'?'Защита':'Ожидание';
+      setText('[data-side]','PvP · '+side+' · '+(s.guarding?'Щит':'Удар'));
+      const spend=$(ui,'[data-guard-spend]');
+      spend.parentElement.hidden=!s.view.home;
+      spend.checked=s.guardSpend;
+      const pair=s.view.siege==='pair';
+      setText('[data-balance]',s.lead==null?'':(s.lead===0?'Равенство в пользу защиты':
+        (s.lead>0?'Впереди на ':'Отстаём на ')+fmt(Math.abs(s.lead))+(pair?' HP':' урона')));
+    }
     if (displayedQuick!==s.quick) updateWarning(s.quick);
     const active=effective(s,cfg);
     setText('[data-my-damage]',fmt(s.mine));
@@ -2247,7 +2429,11 @@
       });
     }
     const pace=s.pace;
-    setText('[data-rate]',pace?'Клуб '+fmt(pace.team)+' / нужно '+fmt(pace.goal)+' ед/с':'Жду здоровья и таймера');
+    setText('[data-rate]',s.pvp?(pace?'Изменение отрыва за секунду · '+fmt(pace.team):'Жду счёта PvP'):
+      pace?'Клуб '+fmt(pace.team)+' / нужно '+fmt(pace.goal)+' ед/с':'Жду здоровья и таймера');
+    if (s.guarding) setText('[data-hint]',s.guardSpend?'На щит действуют выбранный режим, лимиты и ранг ульты.':'Только бесплатный щит SSS. Карты и ульта отключены.');
+    else if (displayedGuard) updateWarning(s.quick);
+    displayedGuard=s.guarding;
     for (const r of stockRanks) {
       const stock=fmt(s.stock[r]);
       const used=r==='b' && s.quick && s.reported.b==null && s.spent.b!=null?'≈'+fmt(s.spent.b):fmt(s.reported[r]);
@@ -2450,6 +2636,8 @@
       '<div class="actions"><button type="button" data-toggle>Старт</button>'+
       '<button type="button" data-fold aria-expanded="true" aria-controls="orders" aria-label="Свернуть"></button></div></header>'+
       '<main id="orders"><fieldset><div class="body"><div class="tactics">'+
+      '<div data-pvp class="checks" hidden><b data-side></b><small data-balance></small>'+
+      '<label><input type="checkbox" data-guard-spend>Разрешить карты и ульту на щит в этом бою</label></div>'+
       '<label class="line" data-modern hidden><span class="label">'+crystal+'Ульта</span><select data-opt="quickCombo" aria-label="Ранг ульты">'+
       '<option value="off">Выключена</option><option value="eee">E × 3</option><option value="ddd">D × 3</option>'+
       '<option value="ccc">C × 3</option><option value="bbb">B × 3 · на этот бой</option></select></label>'+
@@ -2490,6 +2678,12 @@
       schedule(0);
     });
     $(ui,'[data-check-stock]').onclick=verifyStock;
+    $(ui,'[data-guard-spend]').onchange=event=>{
+      guardPermit=event.target.checked?activeID(arena()):null;
+      if (job) closeOurDeck();
+      lifecycle?.changed();
+      schedule(0);
+    };
     $(ui,'[data-toggle]').onclick=()=>running||starting?stop():start();
     $(ui,'[data-fold]').onclick=event=>{
       const main=$(ui,'main');
