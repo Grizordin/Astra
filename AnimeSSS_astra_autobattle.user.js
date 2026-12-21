@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AnimeSSS — Астра · Автобой PvE
 // @namespace    https://animesss.tv/
-// @version      1.7.0
+// @version      1.8.0
 // @description  Автобой PvE и PvP. При первом входе на каждой версии отправляет в Discord ник, клуб, сайт, версию, IP, страну и User-Agent. Журнал и счёт PvP уходят в Cloudflare после боя.
 // @homepageURL  https://github.com/Grizordin/Astra
 // @supportURL   https://github.com/Grizordin/Astra/issues
@@ -782,7 +782,11 @@
           shared={...shared,...fields(s,'server_time_ms battle rules features weakness poll_interval_ms')};
         if(b.mode==='pvp'){
           if(s.teams)shared.teams={attack:fields(s.teams.attack,'total_damage'),defend:fields(s.teams.defend,'total_damage')};
-          if(Array.isArray(s.lanes))shared.lanes=s.lanes.slice(0,3).map(l=>fields(l,'id shield'));
+          if(Array.isArray(s.lanes)){
+            shared.lanes=s.lanes.slice(0,3).map(l=>fields(l,'id shield shield_max'));
+            // Private action receipts do not refresh the public crystal values.
+            shared.lanesAt=at;
+          }
         }
           if(s.viewer)privateView(s.viewer,rev,at);
           estimateB(s);
@@ -1236,10 +1240,10 @@
       if(s.at<here.at || s.phase!=='battle' || s.safety || !joined || document.hidden ||
          anyModal() || checking || !s.ready || (root.dataset.screen && root.dataset.screen!=='battle' && !s.browsing))return;
       retryAt=s.time+1200;
-      if(s.pvp && resume && saved.shield && !s.guarding){
+      if(s.pvp && resume && saved.shield && s.view.home && !s.guarding && guardTarget(s.view,true)){
         const guard=$(root,'[data-intent="guard"]');
         tip.textContent='Возобновление · жду режим «Щит»';
-        if(s.view.home && enabled(guard))guard.click();
+        if(enabled(guard))guard.click();
         return;
       }
       start(true);
@@ -1256,9 +1260,9 @@
     const club=Array.from(document.querySelectorAll('a[href*="/clubs/"]')).find(a=>a.textContent.trim()==='Мой клуб');
     return {nick:nick.trim(),clubId:club?.pathname?.match(/^\/clubs\/(\d+)/)?.[1]};
   }
-  const journal=astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.7.0',battle:inBattle,identity:player});
+  const journal=astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.8.0',battle:inBattle,identity:player});
   const preferences=astraPreferences(), autoStart=astraAutoStart();
-  const services=astraServices({version:'1.7.0',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
+  const services=astraServices({version:'1.8.0',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
   if(!inBattle)return;
   const site=typeof unsafeWindow!=='undefined'?unsafeWindow:window;
   const ranks = ['e', 'd', 'c'];
@@ -1507,6 +1511,10 @@
         measured[r]=prev;
       }
     }
+    // A crystal belongs to the club's side, independently of the player's lane_no.
+    const homeId=v.side==='attack'?0:v.side==='defend'?1:null;
+    const home=pvp && homeId!=null && Array.isArray(data.lanes) ?
+      data.lanes.find(l=>int(l?.id)===homeId) : null;
     latestStart=started;
     lostAt=0;
     state={
@@ -1515,7 +1523,8 @@
       start:number(b.starts_at_ms), end:number(b.ends_at_ms), hp:number(b.hp), maxHP:number(b.max_hp),
       attackHP:number(b.attack_hp),duel:b.duel_damage,crystal:b.crystal,
       attackScore:number(data.teams?.attack?.total_damage),defendScore:number(data.teams?.defend?.total_damage),
-      shields:[0,1].map(i=>number(Array.isArray(data.lanes)?data.lanes.find(x=>x?.id===i)?.shield:null)),
+      shield:int(home?.shield),shieldAt:int(data.lanesAt)??stamp,
+      shieldMax:int(home?.shield_max)||int(rules.shield_cap)||int(b.shield_cap)||previous?.shieldMax||null,
       shieldPower:number(v.hero?.shield_power), guardPower:byRank(r=>(number(rules.rank_power?.[r])||defaultPower[r])*(1+(number(v.hero?.defense_bonus_bps)||0)/10000)),
       guardCast:bounded(u.defense_cast_ms,0,15000,2400),
       ready:number(v.ready_at_ms), ultReady:number(v.ultimate_ready_at_ms), charge:number(v.energy),
@@ -1592,7 +1601,7 @@
   function gameControl(el) {
     if (visible(el)) return true;
     if (!el?.isConnected || el.hidden || el.closest('[inert]') ||
-        !el.matches('button[data-basic],button[data-ultimate],button[data-supply],button[data-hand-slot],button[data-strike-size],button[data-retry],button[data-enlist]')) return false;
+        !el.matches('button[data-basic],button[data-ultimate],button[data-supply],button[data-hand-slot],button[data-strike-size],button[data-retry],button[data-enlist],button[data-intent]')) return false;
     const root=el.closest('#asCastleSiege');
     const holder=el.closest('[hidden]');
     return !!root && infoTab(root) && holder?.matches('.sw-battle,.sw-workspace,[data-screen-panel="battle"]') &&
@@ -1870,6 +1879,15 @@
     }
   }
   let guardPermit=null, fightRole='', lastGuard=null;
+  const defenseKey='astra:pvp:defense:v1', trainingShieldMax=20833;
+  let smartDefense=false, switchAfter=0;
+  try { smartDefense=GM_getValue(defenseKey,'manual')==='smart'; } catch { /* manual by default */ }
+  function guardTarget(view,previous=view?.guarding) {
+    if (!smartDefense || !view?.home || view.shield==null) return previous;
+    if (view.shield<=view.guardAt) return true;
+    if (view.shield>=view.strikeAt) return false;
+    return previous;
+  }
   function positionSide(root) {
     const value=text($(root,'[data-position]'))||text($(root,'[data-board-view]'));
     return /^Вы в защите$/i.test(value)?'defend':/^Вы в атаке$/i.test(value)?'attack':'';
@@ -1894,7 +1912,19 @@
       !['attack','defend'].includes(side) || (label && label!==side) || (live ? live.joined!==true : !label) ?
       'Вступите в PvP и дождитесь подтверждения стороны' :
       (guarding && !home) || mismatch ? 'Проверяю выбор удара или щита' : '';
+    let shield=null;
+    if (home && !fault && !ended) {
+      if (live) {
+        const age=live.at-live.shieldAt+Math.max(0,clock()-live.seen);
+        if (age>=0 && age<=live.stale) shield=live.shield;
+      } else {
+        const shown=text($(bar(side),'.cg-base b')).match(/^Щит\s+(\d[\d ]*)$/i);
+        if (shown) shield=readCount(shown[1]);
+      }
+    }
+    const shieldMax=live?.shieldMax||trainingShieldMax;
     return {side,siege,home,guarding,ended,fault,attackHP:a,defendHP:b,
+      shield,shieldMax,estimated:!live?.shieldMax,guardAt:Math.floor(shieldMax/10),strikeAt:Math.ceil(3*shieldMax/5),
       lead:lead==null?null:side==='defend'?-lead:lead};
   }
   function read(root) {
@@ -1903,7 +1933,8 @@
     const prior=state?.id===ident?state:null;
     const pvp=d.battleMode==='pvp';
     const view=pvp?pvpView(root,live):null;
-    const guarding=!!view?.guarding, guardSpend=!!ident && guardPermit===ident;
+    const guarding=!!view?.guarding, guardSpend=!!ident && guardPermit===ident &&
+      !(smartDefense && guarding && view.shield==null);
     const at=prior ? prior.at+Math.max(0,time-prior.seen) : time;
     const phase=labelsOf(root)||live?.phase;
     const seconds=parseTime(root);
@@ -2243,7 +2274,8 @@
       const check=pvpView(root,s.current);
       if (root.dataset.battleMode!=='pvp' || root.dataset.spectator==='true' ||
           check.fault || check.ended || check.side!==s.side || check.guarding!==s.guarding ||
-          (check.guarding && move.kind!=='beam' && guardPermit!==fight)) return;
+          guardTarget(check)!==check.guarding ||
+          (check.guarding && move.kind!=='beam' && (!s.guardSpend || guardPermit!==fight))) return;
     } else if (root.dataset.battleMode==='pvp' || root.dataset.guarding==='true') return;
     const now=clock(), previous={...committed}, priorUsed=inventoryCheck && {...inventoryCheck.used};
     for (const r of stockRanks) {
@@ -2406,6 +2438,7 @@
       fight=id;
       fightRole=fresh.pvp?fresh.side:'pve';
       lastGuard=fresh.guarding;
+      switchAfter=0;
       starting=false;
       running=true;
       journal.fromDOM(fresh);
@@ -2464,6 +2497,23 @@
     if (pauseReason) { history=[];pauseFor(''); }
     trackUltWait(s.charge>=100 && effective(s,cfg).ult ? s.ultDelay : '');
     if (pending?.outcome==='refused' && waitForGame(root,s)) return;
+    const guard=guardTarget(s.view);
+    if (s.pvp && guard!==s.guarding) {
+      if (job) { closeOurDeck(); return; }
+      if (waitForGame(root,s)) return;
+      note=guard?'Умная защита · жду переключения на щит':'Умная защита · возвращаюсь к удару';
+      const control=$(root,guard?'button[data-intent="guard"]':'button[data-intent="strike"]');
+      if (s.time>=switchAfter && enabled(control) && (!lifecycle || lifecycle.canFire())) {
+        switchAfter=s.time+600;
+        control.click();
+        if (root.dataset.guarding===String(guard)) {
+          switchAfter=0;
+          lifecycle?.changed();
+        }
+      }
+      // Let the arena re-render all costs, abilities and the selected action.
+      return;
+    }
     if (job) {
       note='Колода · '+job.reason;
       return advanceJob(root,s);
@@ -2635,9 +2685,16 @@
     if (s.pvp) {
       const side=s.side==='attack'?'Атака':s.side==='defend'?'Защита':'Ожидание';
       setText('[data-side]','PvP · '+side+' · '+(s.guarding?'Щит':'Удар'));
-      const spend=$(ui,'[data-guard-spend]');
-      spend.parentElement.hidden=!s.view.home;
-      spend.checked=s.guardSpend;
+      $(ui,'[data-defense]').hidden=!s.view.home;
+      $(ui,'[data-guard-spend]').checked=!!s.ident && guardPermit===s.ident;
+      const {shield,shieldMax,estimated,guardAt,strikeAt}=s.view;
+      let ratio=shield==null?'':(100*shield/shieldMax).toLocaleString('ru-RU',{maximumFractionDigits:1})+'%';
+      if (ratio==='10%' && shield>guardAt) ratio='>10%';
+      if (ratio==='60%' && shield<strikeAt) ratio='<60%';
+      const value=shield==null?'Жду данные своего щита':
+        'Свой щит '+fmt(shield)+' / '+fmt(shieldMax)+' · '+ratio+(estimated?' · лимит из тренировки':'');
+      setText('[data-shield]',value);
+      setText('[data-thresholds]',smartDefense?'Щит ≤ '+fmt(guardAt)+' (10%) · Удар ≥ '+fmt(strikeAt)+' (60%)':'');
       const pair=s.view.siege==='pair';
       setText('[data-balance]',s.lead==null?'':(s.lead===0?'Равенство в пользу защиты':
         (s.lead>0?'Впереди на ':'Отстаём на ')+fmt(Math.abs(s.lead))+(pair?' HP':' урона')));
@@ -2662,7 +2719,8 @@
     const pace=s.pace;
     setText('[data-rate]',s.pvp?(pace?'Изменение отрыва за секунду · '+fmt(pace.team):'Жду счёта PvP'):
       pace?'Клуб '+fmt(pace.team)+' / нужно '+fmt(pace.goal)+' ед/с':'Жду здоровья и таймера');
-    if (s.guarding) setText('[data-hint]',s.guardSpend?'На щит действуют выбранный режим, лимиты и ранг ульты.':'Только бесплатный щит SSS. Карты и ульта отключены.');
+    if (s.guarding) setText('[data-hint]',s.guardSpend?'На щит действуют выбранный режим, лимиты и ранг ульты.':
+      s.noHero?'Бесплатный щит недоступен без героя SSS. Карты и ульта отключены.':'Только бесплатный щит SSS. Карты и ульта отключены.');
     else if (displayedGuard) updateWarning(s.quick);
     displayedGuard=s.guarding;
     for (const r of stockRanks) {
@@ -2763,6 +2821,7 @@
       input[type=checkbox]:checked{background:linear-gradient(#ffe0aa,#efa37f);border-color:#ffdfaa}
       input[type=checkbox]:checked::before{content:"";width:5px;height:9px;margin-top:-2px;border:solid #4b2937;border-width:0 2px 2px 0;transform:rotate(45deg)}
       .checks{display:flex;flex-wrap:wrap;gap:8px 20px}
+    [data-defense]{display:grid;gap:7px;flex:1 0 100%;min-width:0}
       small,[data-hint],[data-last],[data-rate]{display:block;color:var(--muted);font-size:12px;line-height:1.45;overflow-wrap:anywhere}
       [data-start-hint]:not(:empty){margin-top:5px}
       [data-plan]:empty,[data-plan]:has(label[hidden]+small:empty){display:none}
@@ -2868,7 +2927,10 @@
       '<button type="button" data-fold aria-expanded="true" aria-controls="orders" aria-label="Свернуть"></button></div></header>'+
       '<main id="orders"><fieldset><div class="body"><div class="tactics">'+
       '<div data-pvp class="checks" hidden><b data-side></b><small data-balance></small>'+
-      '<label><input type="checkbox" data-guard-spend>Разрешить карты и ульту на щит в этом бою</label></div>'+
+      '<div data-defense hidden><label class="line"><span class="label">Защита</span>'+
+      '<select data-defense-mode aria-label="Защита в PvP"><option value="manual">Ручная</option>'+
+      '<option value="smart">Умная защита</option></select></label><div><small data-shield></small><small data-thresholds></small></div>'+
+      '<label><input type="checkbox" data-guard-spend>Разрешить карты и ульту на щит в этом бою</label></div></div>'+
       '<label class="line" data-modern hidden><span class="label">'+crystal+'Ульта</span><select data-opt="quickCombo" aria-label="Ранг ульты">'+
       '<option value="off">Выключена</option><option value="eee">E × 3</option><option value="ddd">D × 3</option>'+
       '<option value="ccc">C × 3</option><option value="bbb">B × 3 · на этот бой</option></select></label>'+
@@ -2909,6 +2971,17 @@
       schedule(0);
     });
     $(ui,'[data-check-stock]').onclick=()=>verifyStock(false);
+    const defense=$(ui,'[data-defense-mode]');
+    defense.value=smartDefense?'smart':'manual';
+    defense.onchange=()=>{
+      smartDefense=defense.value==='smart';
+      try { GM_setValue(defenseKey,defense.value); } catch { /* current tab only */ }
+      switchAfter=0;
+      if (job) closeOurDeck();
+      if (running) records?.diagnostic(mode,smartDefense?'PvP · Умная защита':'PvP · Ручная защита');
+      lifecycle?.changed();
+      schedule(0);
+    };
     $(ui,'[data-guard-spend]').onchange=event=>{
       guardPermit=event.target.checked?activeID(arena()):null;
       if (job) closeOurDeck();
