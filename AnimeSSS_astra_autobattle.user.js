@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AnimeSSS — Астра · Автобой PvE
 // @namespace    https://animesss.tv/
-// @version      1.8.0
+// @version      1.9.0
 // @description  Автобой PvE и PvP. При первом входе на каждой версии отправляет в Discord ник, клуб, сайт, версию, IP, страну и User-Agent. Журнал и счёт PvP уходят в Cloudflare после боя.
 // @homepageURL  https://github.com/Grizordin/Astra
 // @supportURL   https://github.com/Grizordin/Astra/issues
@@ -1094,8 +1094,8 @@
     return {attach};
   }
 
-  // Keep a one-battle plan in userscript storage. Only the tab holding the
-  // battle lock may take ownership. A reload releases the lease, not the plan.
+  // A persistent preference arms individual 20:00 Moscow battles. The tab lease,
+  // the cancellation marker and pending actions always belong to one battle.
   function astraAutoStart(){
     const scheduled='astra:scheduled:v1', active='astra:running:v2', owner=crypto.randomUUID();
     let box, tip, planned=null, owned=null, retryAt=0, heartbeat=0, problem='';
@@ -1133,33 +1133,69 @@
     }
     const same=(a,b)=>!!(a && b && a.id===b.id && a.at===b.at && a.who===b.who &&
       (a.role||'pve')===(b.role||'pve'));
-    const intent=id=>({shield:arena()?.dataset.guarding==='true',guardSpend:guardPermit===id});
+    const intent=()=>({schema:settingsRevision,shield:arena()?.dataset.guarding==='true',guardSpend:prefs.spend===true});
+    const onTime=p=>!!p && p.at%86400000===17*3600000;
+    const skipped=(p,skip)=>!!p && skip?.id===p.id && skip.at===p.at;
     const held=p=>p?.owner && p.owner!==owner && p.until>clock();
     function cancel(){
       const p=planned;
+      if(p)remember({skip:{id:p.id,at:p.at}});
       if(p)for(const k of [scheduled,active]){
         const saved=get(k);
         if(same(saved,p) && !held(saved))put(k,null);
       }
       planned=owned=null;
-      if(box){box.checked=false;tip.textContent=problem;}
+      if(box){box.checked=!!prefs.auto;tip.textContent=problem;}
     }
     function savePlan(data){
       if(put(scheduled,data))planned=data;
     }
+    function migrate(k,p){
+      // The last selection may still be recoverable even from a finished 1.8 battle.
+      prefs=readPrefs();
+      if(!prefs.explicit){
+        const selected=p.mode==='free'?'pace':p.mode;
+        if(p.bbb && !preferences.getItem(modeKey(selected))){
+          const prior=loadOptions(selected);
+          prior.quickCombo='bbb';storeMode(selected,prior);
+        }
+        remember({mode:selected,explicit:true,notice:p.mode==='free',
+          ...(k===scheduled && prefs.auto==null?{auto:true}:{}),
+          ...(p.guardSpend && prefs.spend==null?{spend:true}:{})});
+      }
+      const migrated={...p,mode:prefs.mode,schema:settingsRevision,guardSpend:!!prefs.spend,
+        bbb:loadOptions(prefs.mode).quickCombo==='bbb'};
+      return put(k,migrated)?migrated:null;
+    }
     function attach(){
+      if(settingsRevision===1 && !prefs.explicit){
+        const root=arena(), who=root?.dataset.userId||player().nick;
+        const prev=[scheduled,active].map(k=>[k,get(k)]).filter(([,p])=>
+          p && who && p.who===String(who) && !p.schema && !held(p) && Object.hasOwn(modes,p.mode))
+          .sort((a,b)=>Number(b[1].id===activeID(root))-Number(a[1].id===activeID(root)) || b[1].at-a[1].at)[0];
+        if(prev && migrate(...prev)){
+          mode=prefs.mode;cfg=loadOptions(mode);
+        }
+      }
       const label=document.createElement('label');
-      label.innerHTML='<input type="checkbox" data-autostart>Автостарт в 20:00 МСК';
+      label.innerHTML='<input type="checkbox" data-autostart>Автостарт каждый день в 20:00 МСК';
       tip=document.createElement('small');
       tip.dataset.startHint='';
       $(ui,'[data-plan]').append(label,tip);
       box=label.firstElementChild;
+      box.checked=!!prefs.auto;
       box.onchange=()=>{
-        if(!box.checked){cancel();schedule(0);return;}
+        if(!box.checked){
+          remember({auto:false});
+          if(!running && !starting)cancel();
+          retryAt=0;schedule(0);return;
+        }
         const root=arena(), s=root && read(root), plan=s && info(root,s);
-        if(!plan || plan.at%86400000!==17*3600000 || s.phase!=='scheduled' || s.terminal ||
-           s.at>=plan.end || !saveOptions()){box.checked=false;return;}
-        savePlan({...plan,...intent(plan.id),bbb:cfg.quickCombo==='bbb'});
+        if(!saveOptions()){box.checked=false;return;}
+        remember({auto:true,skip:null});
+        if(!running && !starting && onTime(plan) && !s.terminal && s.at<plan.end)
+          savePlan({...plan,...intent(),bbb:cfg.quickCombo==='bbb'});
+        retryAt=0;
         schedule(0);
       };
     }
@@ -1167,13 +1203,13 @@
       if(!owned)return true;
       const saved=get(active);
       if(!same(saved,owned) || saved.owner!==owner)return false;
-      owned={...owned,...extra,...intent(owned.id),mode,bbb:cfg.quickCombo==='bbb',until:clock()+8000};
+      owned={...owned,...extra,...intent(),mode,bbb:cfg.quickCombo==='bbb',until:clock()+8000};
       heartbeat=clock()+2000;
       return put(active,owned);
     }
     function changed(){
       if(owned)refresh();
-      else if(planned && same(planned,get(scheduled)))savePlan({...planned,...intent(planned.id),mode,bbb:cfg.quickCombo==='bbb'});
+      else if(planned && same(planned,get(scheduled)))savePlan({...planned,...intent(),mode,bbb:cfg.quickCombo==='bbb'});
     }
     function claim(root,s,resume){
       const here=info(root,s), previous=get(active);
@@ -1181,7 +1217,7 @@
       if(!here)return !resume;
       if(held(previous) && same(previous,here))return false;
       const continuing=same(previous,here);
-      const next={...here,...intent(here.id),owner,until:clock()+8000,bbb:cfg.quickCombo==='bbb',
+      const next={...here,...intent(),owner,until:clock()+8000,bbb:cfg.quickCombo==='bbb',
         guard:continuing?previous.guard:null};
       if(!put(active,next))return !resume;
       if(get(active)?.owner!==owner)return false;
@@ -1189,7 +1225,7 @@
       heartbeat=clock()+2000;
       if(same(here,get(scheduled)))put(scheduled,null);
       if(next.guard?.until>clock())restoreGuard(next.guard);
-      if(box){box.checked=false;box.parentElement.hidden=true;tip.textContent='';}
+      if(box){box.checked=!!prefs.auto;box.disabled=false;tip.textContent='';}
       return true;
     }
     function valid(root,s){
@@ -1210,33 +1246,52 @@
       let saved=null, resume=false;
       for(const k of [active,scheduled]){
         const p=get(k);
-        if(!p)continue;
+        if(!p || (p.schema??1)!==settingsRevision)continue;
         if(s.at>=p.end || (s.terminal && same(p,here))){if(!held(p))put(k,null);continue;}
         if(!same(p,here) || !Object.hasOwn(modes,p.mode) || s.at>=here.end)continue;
-        saved=p;resume=k===active;break;
+        if(!p.schema && !held(p)){
+          saved=migrate(k,p);
+          if(!saved){tip.textContent=problem;return;}
+        }else saved=p;
+        resume=k===active;break;
       }
-      box.parentElement.hidden=s.phase!=='scheduled' || resume;
-      box.disabled=!here || here.at%86400000!==17*3600000 || s.terminal || checking;
-      box.checked=!!saved && !resume;
+      const settings=readPrefs();
+      const skip=skipped(here,settings.skip);
+      box.disabled=checking;
+      box.checked=!!settings.auto;
+      if(!resume && (!settings.auto || skip || !onTime(here)))saved=null;
+      if(!saved && settings.auto && !skip && onTime(here) && !s.terminal && s.at<here.end &&
+          (s.phase==='scheduled'||s.phase==='battle')){
+        const selected=Object.hasOwn(modes,settings.mode)?settings.mode:mode;
+        const options=loadOptions(selected);
+        const plan={...here,...intent(),guardSpend:!!settings.spend,mode:selected,bbb:options.quickCombo==='bbb'};
+        if(put(scheduled,plan))saved=plan;
+      }
       if(!saved){
         planned=null;
-        tip.textContent=problem || (s.phase==='scheduled' && box.disabled ?
+        tip.textContent=problem || (!box.checked?'':
+          skip?'Этот бой пропущен. Автостарт следующих боёв включён.':
           root.dataset.spectator==='true'?'Наблюдение · автостарт недоступен':
-          !here?'Жду время и сторону этого боя':checking?'Проверяю карты':'Автостарт доступен для боя на 20:00 МСК':'');
+          !here?'Жду время и сторону этого боя':'Для следующего боя в 20:00 МСК');
         return;
       }
       if(held(saved)){
         planned=null;tip.textContent='Автобой работает в другой вкладке.';retryAt=s.time+1500;return;
       }
-      if(!same(planned,saved) || planned.mode!==saved.mode || planned.bbb!==saved.bbb){
-        planned=saved;mode=saved.mode;cfg=loadOptions(mode);
-        if(s.pvp)guardPermit=saved.guardSpend?here.id:null;
-        if(saved.bbb && !s.terminal)cfg.quickCombo='bbb';
+      // The plan identifies a battle to start or resume. Settings can change after it was saved.
+      if(!same(planned,saved) || planned.mode!==saved.mode || planned.bbb!==saved.bbb ||
+          mode!==settings.mode || prefs.spend!==settings.spend || prefs.defense!==settings.defense){
+        planned=saved;
+        prefs=settings;
+        mode=settings.mode;
+        cfg=loadOptions(mode);
+        smartDefense=settings.defense==='smart';
+        $(ui,'[data-defense-mode]').value=smartDefense?'smart':'manual';
         updateOptions();
       }
       const joined=s.current?.joined ?? (!gameControl($(root,'[data-enlist]')) || s.noHero);
       tip.textContent=(resume?'Возобновлю после восстановления связи. ':joined?'Оставьте вкладку боя открытой. ':'Вступите в бой на сайте. ')+
-        '№'+s.ident+' · '+modes[mode]+' · Esc отменяет запуск.';
+        '№'+s.ident+' · '+modes[mode]+' · Esc пропустит этот бой.';
       if(s.at<here.at || s.phase!=='battle' || s.safety || !joined || document.hidden ||
          anyModal() || checking || !s.ready || (root.dataset.screen && root.dataset.screen!=='battle' && !s.browsing))return;
       retryAt=s.time+1200;
@@ -1260,9 +1315,9 @@
     const club=Array.from(document.querySelectorAll('a[href*="/clubs/"]')).find(a=>a.textContent.trim()==='Мой клуб');
     return {nick:nick.trim(),clubId:club?.pathname?.match(/^\/clubs\/(\d+)/)?.[1]};
   }
-  const journal=astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.8.0',battle:inBattle,identity:player});
+  const journal=astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.9.0',battle:inBattle,identity:player});
   const preferences=astraPreferences(), autoStart=astraAutoStart();
-  const services=astraServices({version:'1.8.0',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
+  const services=astraServices({version:'1.9.0',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
   if(!inBattle)return;
   const site=typeof unsafeWindow!=='undefined'?unsafeWindow:window;
   const ranks = ['e', 'd', 'c'];
@@ -1279,7 +1334,7 @@
   }
   const cost = { e: 1, d: 1.8, c: 3.3 };
   const defaultPower = { e: 300, d: 600, c: 1200 };
-  const modes = {free:'Экономия', pace:'По темпу', max:'Максимум'};
+  const modes = {free:'Экономия', pace:'Смешанный', max:'Максимум'};
   const lowerRank = value => typeof value === 'string' && /^[cde]$/i.test(value) ? value.toLowerCase() : '';
   const number = x => (typeof x === 'number' || typeof x === 'string' && /^\d+$/.test(x)) &&
     Number.isFinite(+x) && +x >= 0 ? +x : null;
@@ -1289,7 +1344,35 @@
   const fmt = x => x == null ? '—' : Math.round(x).toLocaleString('ru-RU');
   const cardsOf = s => Array.from(s || '').map(lowerRank).filter(Boolean).sort().join('');
   const routeId = int(route?.[1] || query.get('battle_id') || query.get('id'));
-  const configKey = 'astra.autobattle.pve.1';
+  // Independent of the script version. Bump only for an intentional settings reset.
+  const settingsRevision=1;
+  const configKey = 'astra.autobattle.pve.'+settingsRevision;
+  let panelKey='', prefs={};
+  const modeKey=name=>(panelKey||configKey)+'.'+name;
+  function readPrefs(){
+    try { return GM_getValue(panelKey,null)||prefs; } catch { return prefs; }
+  }
+  function remember(changes){
+    prefs={...readPrefs(),...changes};
+    try { GM_setValue(panelKey,prefs); } catch { /* tab only without a userscript manager */ }
+  }
+  function initPrefs(root){
+    const account=accountName() || (typeof player==='function' && player().nick) || root.dataset.userId || '';
+    panelKey='astra:panel:'+settingsRevision+':'+account;
+    prefs=readPrefs();
+    if(!Object.hasOwn(modes,prefs.mode) || (prefs.mode==='free' && !prefs.explicit))
+      remember({mode:'pace',notice:true});
+    mode=prefs.mode;
+    cfg=loadOptions(mode);
+    smartDefense=prefs.defense==='smart';
+    if(settingsRevision===1 && prefs.defense==null){
+      try { smartDefense=GM_getValue('astra:pvp:defense:v1','manual')==='smart'; } catch {}
+      remember({defense:smartDefense?'smart':'manual'});
+    }
+  }
+  function storeMode(name,options){
+    try { preferences.setItem(modeKey(name),JSON.stringify(options)); } catch { /* tab only */ }
+  }
   function defaults(mode) {
     return {
       ult:true, combo:mode === 'max' ? 'ccc' : 'cde', refill:true, weakOnly:false,
@@ -1301,7 +1384,8 @@
   function loadOptions(mode) {
     const prefs = defaults(mode);
     try {
-      const stored = JSON.parse(preferences.getItem(configKey + '.' + mode));
+      const saved=preferences.getItem(modeKey(mode));
+      const stored = JSON.parse(saved ?? (settingsRevision===1?preferences.getItem(configKey + '.' + mode):null));
       if (!stored) return prefs;
       for (const k of ['ult','refill','weakOnly','batch','weakFirst']) {
         if (typeof stored[k] === 'boolean') prefs[k] = stored[k];
@@ -1446,6 +1530,89 @@
     return choices[0];
   }
 
+  // Average rates over a ten-minute fight. The two measured limits come from the
+  // 21 Dec shadow runs. The mixed trial changed tactics, it was not pace mode.
+  function estimateDamage(s,mode,options){
+    if(s.guarding || s.terminal)return null;
+    const opt=effective(s,options), live=s.current;
+    const cooldown=(live?.cooldown||1000)/1000;
+    const freeHit=s.noHero?0:s.beam*(484+96*1.5)/580;
+    const freeCount=600/(cooldown+20/580);
+    const freeDamage=freeCount*freeHit;
+    const budget={}, estimated=r=>s.stock[r]==null || opt.limit[r]!=null && s.spent[r]==null;
+    for(const r of stockRanks){
+      const stock=s.stock[r]==null?Infinity:Math.max(0,s.stock[r]-opt.keep[r]);
+      const limit=opt.limit[r]==null?Infinity:Math.max(0,opt.limit[r]-(s.spent[r]??0));
+      budget[r]=Math.min(stock,limit);
+    }
+    const paid=mode!=='free'||opt.weakOnly, active=opt.ult&&(opt.refill||opt.combo===s.slots);
+    const weak=s.current?.weak;
+    const cycle=weak?.cycle||s.weak||'';
+    const factor=weak?.factor||s.weakFactor||1;
+    const share=r=>cycle?cycle.toLowerCase().split(r).length-1:0;
+    const uptime=weak?Math.min(1,weak.duration/weak.period):s.weak?1:0;
+    const unknown=(paid && ranks.some(r=>estimated(r) && budget[r]>0)) ||
+      (active && [...opt.combo].some(r=>estimated(r) && budget[r]>0));
+    const cards=paid && live?.cardsAllowed!==false && ranks.some(r=>budget[r]>0);
+    const usable=cards && (mode!=='free'||ranks.some(r=>budget[r]&&share(r)));
+    const combos=active && live?.ultAllowed!==false && (mode!=='pace'||usable);
+    const r=opt.combo?.[0], same=r && opt.combo===r.repeat(3);
+    const baseUlt={b:13392,c:9936,d:8208,e:7344};
+    const cast=(s.castMs??2400)/1000;
+    const interval=cooldown+(usable && opt.batch && mode!=='free'?13.8/555:20/580);
+    const chargeSeconds=Math.ceil((live?.cost||100)/(usable && mode!=='free'?12:8))*interval;
+    const ultPeriod=Math.max((live?.ultCooldown??45000)/1000,chargeSeconds)+cast;
+    let casts=combos && (usable||freeHit) ? Math.max(0,1+Math.floor((600-chargeSeconds-cast)/ultPeriod)) : 0;
+    if(casts){
+      for(const key of new Set(opt.combo))casts=Math.min(casts,Math.floor(budget[key]/(opt.combo.split(key).length-1)));
+      for(const key of opt.combo)budget[key]-=casts;
+    }
+    const turns=Math.max(0,(600-casts*cast)/interval-casts);
+    let total=casts*(same?(live?.ultPower?.[r]??baseUlt[r]):0);
+    const power=r=>s.power[r]*(1+(factor-1)*uptime*share(r)/Math.max(1,cycle.length));
+    let left=turns;
+    // Weakness-only attacks have no series. A single rank cannot be hit during its cooldown.
+    const rankSlots=Math.min(turns,600000/(s.rankDelay||1));
+    if(usable && mode==='free'){
+      for(const key of ranks){
+        const qty=Math.min(budget[key],rankSlots*uptime*share(key)/cycle.length,left);
+        total+=qty*s.power[key]*factor;
+        left-=qty;
+      }
+    }else if(usable){
+      const triples=opt.batch && s.maxBatch>=3 && !s.handOnly;
+      const single=triples?{c:161,d:136,e:80}:{c:22,d:24,e:12};
+      const triple={c:52,d:57,e:56};
+      // A blocked award eventually stops the chain. Allow only the part that
+      // the smallest remaining rank budget can support, then model singles.
+      const scale=triples?Math.min(turns/542,...ranks.map(k=>budget[k]/(single[k]+3*triple[k]))):0;
+      const used={};
+      for(const k of ranks){
+        used[k]=triple[k]*scale;
+        left-=used[k];
+        budget[k]-=used[k]*3;
+        total+=used[k]*3*power(k);
+      }
+      // Reallocate singles when a rank runs out. Remaining opportunities go to SSS.
+      for(let pass=0;pass<3 && left>0.001;pass++){
+        const eligible=ranks.filter(k=>budget[k]>0.001 && used[k]<rankSlots-0.001);
+        const weight=k=>single[k]*(mode==='max' && opt.weakFirst?1+uptime*share(k)/Math.max(1,cycle.length):1);
+        const sum=eligible.reduce((n,k)=>n+weight(k),0);
+        if(!sum)break;
+        const count=left;
+        for(const k of eligible){
+          const qty=Math.min(count*weight(k)/sum,budget[k],rankSlots-used[k]);
+          total+=qty*power(k);
+          budget[k]-=qty;left-=qty;used[k]+=qty;
+        }
+      }
+    }
+    total+=Math.max(0,left)*freeHit;
+    if(!usable && !casts)total=freeDamage;
+    const hi=Math.max(0,total/600), lo=mode==='pace'?Math.min(freeDamage/600,hi):hi;
+    return {lo,hi,unknown,casts};
+  }
+
   // Only small numerical fields from the game's normal state update are kept
   // in memory. No battle requests of our own, no request bodies, tokens or card IDs.
   let state = null, latestStart = 0, laneUntil = 0, preparingUntil=0, buffUntil = 0, seq = 0;
@@ -1538,6 +1705,12 @@
       awakeUntil:number(v.tactics?.awake_ms), weak, pressure, cost:number(u.cost)||100, lock,
       support:1+(number(u.support_attack_bonus_bps)??2000)/10000,
       cast:bounded(u.attack_cast_ms,0,15000,2400), cooldown:bounded(rules.cooldown_ms,1,30000,1000),
+      ultPower:byRank(r=>{
+        const unit=number(r==='b'?u.b_power:rules.rank_power?.[r]);
+        if(unit==null || [u.base_power,u.rank_sum_bps,u.focus_attack_bps,u.attack_extra].some(x=>number(x)==null))return null;
+        const base=Math.round(+u.base_power+3*unit*u.rank_sum_bps/10000);
+        return Math.round(base*u.focus_attack_bps/10000)+Number(u.attack_extra);
+      }),
       stale:Math.max(5000,Math.min(30000,3*(number(data.poll_interval_ms)||2000))),
       maxBatch:bounded(rules.max_cards_per_action,1,3,3),
       beam:number(v.hero?.strike_power)||240, power:byRank(r=>(number(rules.rank_power?.[r])||defaultPower[r])*(1+(number(v.hero?.attack_bonus_bps)||0)/10000)),
@@ -1698,7 +1871,7 @@
   }
   const lifecycle=autoStart, records=journal;
   for(const name of Object.keys(modes))preferences.getItem(configKey+'.'+name);
-  let running=false, mode='free', cfg=loadOptions('free'), ui, fight=null;
+  let running=false, mode='pace', cfg=defaults(mode), ui, fight=null;
   let history=[], job=null, pending=null, releaseLock=null, epoch=0, lastClock=null, tickAt=0;
   let nextAction=0, laneDOM=0, lastUlt=0, cadence=1.25, lastShot=0, issued=0;
   let note='', lastMove='Ещё нет действий', fallback='', blockedUntil={}, committed={};
@@ -1743,7 +1916,7 @@
 
   // The user's own account menu supplies
   // the name. Never derive it from a participant, chat message or roster.
-  let inventoryCheck=null, checking=false, syncing=false, checkedKey='', restoredKey='';
+  let inventoryCheck=null, checking=false, syncing=false, checkedKey='', restoredKey='', preflightAt=0;
   const stockLifetime=960000; // Five minutes of preparation, ten minutes of battle and grace.
   const stockKey='astra:preflight:v1';
   function stockAccount(root) {
@@ -1761,6 +1934,8 @@
     if (!key) return;
     if (restoredKey!==key) {
       restoredKey=key;
+      // Restore the battle plan and let a mode change settle before choosing ranks.
+      preflightAt=s.time+850;
       try {
         const saved=GM_getValue(stockKey,null);
         if (saved?.key===key && saved.until>clock() && saved.used && saved.base && saved.counts) {
@@ -1772,7 +1947,7 @@
     if (s.phase!=='scheduled' || syncing || checking || !navigator.onLine) return;
     const known=state?.id===s.ident?state:null;
     const left=known?.start?(known.start-s.at)/1000:parseTime(root);
-    if (left==null || left<=0 || left>300) return;
+    if (left==null || left<=0 || left>300 || left>2 && s.time<preflightAt) return;
     const joined=known?.joined===true || !!positionSide(root);
     if (!(joined || lifecycle?.armed()) || (mode==='free' && !cfg.weakOnly && cfg.quickCombo==='off')) return;
     const recent=inventoryCheck?.key===key && inventoryCheck.until>clock()+left*1000+600000;
@@ -1878,10 +2053,9 @@
       schedule(0);
     }
   }
-  let guardPermit=null, fightRole='', lastGuard=null;
-  const defenseKey='astra:pvp:defense:v1', trainingShieldMax=20833;
+  let fightRole='', lastGuard=null;
+  const trainingShieldMax=20833;
   let smartDefense=false, switchAfter=0;
-  try { smartDefense=GM_getValue(defenseKey,'manual')==='smart'; } catch { /* manual by default */ }
   function guardTarget(view,previous=view?.guarding) {
     if (!smartDefense || !view?.home || view.shield==null) return previous;
     if (view.shield<=view.guardAt) return true;
@@ -1933,7 +2107,7 @@
     const prior=state?.id===ident?state:null;
     const pvp=d.battleMode==='pvp';
     const view=pvp?pvpView(root,live):null;
-    const guarding=!!view?.guarding, guardSpend=!!ident && guardPermit===ident &&
+    const guarding=!!view?.guarding, guardSpend=!!ident && prefs.spend===true &&
       !(smartDefense && guarding && view.shield==null);
     const at=prior ? prior.at+Math.max(0,time-prior.seen) : time;
     const phase=labelsOf(root)||live?.phase;
@@ -2275,7 +2449,7 @@
       if (root.dataset.battleMode!=='pvp' || root.dataset.spectator==='true' ||
           check.fault || check.ended || check.side!==s.side || check.guarding!==s.guarding ||
           guardTarget(check)!==check.guarding ||
-          (check.guarding && move.kind!=='beam' && (!s.guardSpend || guardPermit!==fight))) return;
+          (check.guarding && move.kind!=='beam' && (!s.guardSpend || prefs.spend!==true))) return;
     } else if (root.dataset.battleMode==='pvp' || root.dataset.guarding==='true') return;
     const now=clock(), previous={...committed}, priorUsed=inventoryCheck && {...inventoryCheck.used};
     for (const r of stockRanks) {
@@ -2616,6 +2790,7 @@
     if (el.textContent!==value) el.textContent=value;
   }
   function updateOptions() {
+    $(ui,'[data-mode-note]').hidden=mode!=='pace' || !prefs.notice;
     for (const el of $$(ui,'[data-mode]')) el.setAttribute('aria-pressed',String(el.dataset.mode===mode));
     for (const row of $$(ui,'[data-for]')) row.hidden=!row.dataset.for.split(' ').includes(mode);
     for (const el of $$(ui,'[data-opt]')) {
@@ -2632,7 +2807,7 @@
     for (const el of $$(ui,'[data-legacy]')) el.hidden=quick;
     for (const el of $$(ui,'[data-modern]')) el.hidden=!quick;
     for (const el of $$(ui,'[data-b-only]')) el.hidden=!quick;
-    setText('[data-opt=quickCombo] option[value=bbb]',mode==='max'?'B × 3':'B × 3 · на этот бой');
+    setText('[data-opt=quickCombo] option[value=bbb]','B × 3');
     $(ui,'[data-opt=refill]').disabled=!cfg.ult;
     $(ui,'[data-opt=combo]').disabled=!cfg.ult;
     const paid=mode!=='free' || cfg.weakOnly;
@@ -2664,11 +2839,35 @@
     for (const el of $$(ui,'[data-rank]')) {
       cfg[el.dataset.field][el.dataset.rank]=int(el.value)??(el.dataset.field==='limit'?null:0);
     }
-    // Economy and pace still require an explicit choice of B each battle.
-    const stored=mode!=='max' && cfg.quickCombo==='bbb'?{...cfg,quickCombo:'off'}:cfg;
-    try { preferences.setItem(configKey+'.'+mode,JSON.stringify(stored)); } catch { /* session only */ }
+    storeMode(mode,cfg);
     updateWarning();
     return true;
+  }
+  let sampleFight='', samples=[];
+  function showRates(s){
+    const projection=estimateDamage(s,mode,cfg);
+    $(ui,'[data-estimate]').hidden=!projection;
+    if(projection){
+      const {lo,hi,unknown}=projection;
+      const range=k=>Math.round(lo*k)===Math.round(hi*k)?fmt(hi*k):fmt(lo*k)+'–'+fmt(hi*k);
+      setText('[data-dps]',range(1));
+      setText('[data-dpm]',range(60));
+      setText('[data-basis]',(mode==='pace' && hi>lo?'От SSS до игры картами':'По тренировке за 10 минут')+
+        (unknown?' · запас карт не подтверждён':''));
+    }
+    // Use deltas from the personal counter. Never include prior damage on reload.
+    const key=s.ident+'-'+s.side+'-'+mode+'-'+s.guarding;
+    const last=samples.at(-1);
+    if(!running || !projection || s.safety || s.mine==null || key!==sampleFight ||
+       last && (s.mine<last.mine || s.time-last.at>4000 || s.time<last.at))samples=[];
+    sampleFight=key;
+    if(running && projection && !s.safety && s.mine!=null && (!samples.length || s.time-last.at>=950)){
+      samples.push({at:s.time,mine:s.mine});
+      while(samples.length>1 && s.time-samples[1].at>=60000)samples.shift();
+    }
+    const end=samples.at(-1), first=samples[0];
+    const dt=first?(end.at-first.at)/1000:0;
+    setText('[data-actual]',dt>=5?'Факт за '+fmt(dt)+' с · '+fmt(end.mine-first.mine)+' урона · '+fmt((end.mine-first.mine)/dt)+'/с':'');
   }
   function render(s) {
     const busy=running||starting;
@@ -2686,7 +2885,7 @@
       const side=s.side==='attack'?'Атака':s.side==='defend'?'Защита':'Ожидание';
       setText('[data-side]','PvP · '+side+' · '+(s.guarding?'Щит':'Удар'));
       $(ui,'[data-defense]').hidden=!s.view.home;
-      $(ui,'[data-guard-spend]').checked=!!s.ident && guardPermit===s.ident;
+      $(ui,'[data-guard-spend]').checked=prefs.spend===true;
       const {shield,shieldMax,estimated,guardAt,strikeAt}=s.view;
       let ratio=shield==null?'':(100*shield/shieldMax).toLocaleString('ru-RU',{maximumFractionDigits:1})+'%';
       if (ratio==='10%' && shield>guardAt) ratio='>10%';
@@ -2702,6 +2901,7 @@
     if (displayedQuick!==s.quick) updateWarning(s.quick);
     const active=effective(s,cfg);
     setText('[data-my-damage]',fmt(s.mine));
+    showRates(s);
     setText('[data-my-actions]',fmt(s.ownCount));
     setText('[data-weak]',s.weak?'+'+fmt((s.weakFactor-1)*100)+'% '+s.weak.toUpperCase():'');
     setText('[data-energy-info]',fmt(s.charge)+'%');
@@ -2753,6 +2953,7 @@
     }
   }
   function mount() {
+    initPrefs(arena());
     const host=document.createElement('div');
     host.id='astra-autobattle';
     ui=host.attachShadow({mode:'open'});
@@ -2826,6 +3027,10 @@
       [data-start-hint]:not(:empty){margin-top:5px}
       [data-plan]:empty,[data-plan]:has(label[hidden]+small:empty){display:none}
       [data-plan] label{color:var(--gold);font-weight:600}
+    [data-mode-note]{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;padding:8px var(--pad);
+      background:#352735;border-bottom:1px solid var(--edge);color:var(--gold);font-size:12px}
+    [data-mode-note] span{flex:1 1 290px}
+    [data-mode-note] button{min-height:28px;padding:4px 9px}
       .stats{align-items:stretch}
       .stat{flex:none;padding:0 5%;border-left:1px solid var(--edge)}
       .stat:first-child{padding-left:0;border:0}
@@ -2833,6 +3038,11 @@
       .stat small{color:#d4ccdf;white-space:nowrap}
       .stat b{display:block;font-size:clamp(17px,1.9cqi,23px);line-height:1.28;color:var(--light);white-space:nowrap}
       .stat [data-energy-info]{color:#e9ceff}
+    [data-estimate]{display:grid;gap:3px;padding-block:8px;border-block:1px solid var(--edge)}
+    .forecast{display:flex;flex-wrap:wrap;align-items:baseline;gap:3px 12px}
+    .forecast span{white-space:nowrap;color:var(--muted);font-size:12px}
+    .forecast b{font-size:15px;color:var(--gold);font-weight:650}
+    [data-actual]{color:#a1e3d0}
       .meter{height:7px;margin-top:7px;background:#131023;border:1px solid #b59bad69;border-radius:8px;padding:1px}
       .meter i{display:block;width:0;height:100%;border-radius:8px;background:linear-gradient(90deg,#8658ed,#d4a1ff 72%,#fff2cb);box-shadow:0 0 7px #b877ff8c}
       .gems{gap:8px;flex:none;padding-inline:4px}
@@ -2925,15 +3135,17 @@
       Object.entries(modes).map(([id,name])=>'<button type="button" data-mode="'+id+'">'+modeIcons[id]+name+'</button>').join('')+'</nav>'+
       '<div class="actions"><button type="button" data-toggle>Старт</button>'+
       '<button type="button" data-fold aria-expanded="true" aria-controls="orders" aria-label="Свернуть"></button></div></header>'+
+      '<div data-mode-note hidden role="status"><span>Включён «Смешанный». При отставании клуба расходуются карты.</span>'+
+      '<button type="button" data-economy>Вернуть экономию</button><button type="button" data-accept>Понятно</button></div>'+
       '<main id="orders"><fieldset><div class="body"><div class="tactics">'+
       '<div data-pvp class="checks" hidden><b data-side></b><small data-balance></small>'+
       '<div data-defense hidden><label class="line"><span class="label">Защита</span>'+
       '<select data-defense-mode aria-label="Защита в PvP"><option value="manual">Ручная</option>'+
       '<option value="smart">Умная защита</option></select></label><div><small data-shield></small><small data-thresholds></small></div>'+
-      '<label><input type="checkbox" data-guard-spend>Разрешить карты и ульту на щит в этом бою</label></div></div>'+
+      '<label><input type="checkbox" data-guard-spend>Разрешить карты и ульту на щит в PvP</label></div></div>'+
       '<label class="line" data-modern hidden><span class="label">'+crystal+'Ульта</span><select data-opt="quickCombo" aria-label="Ранг ульты">'+
       '<option value="off">Выключена</option><option value="eee">E × 3</option><option value="ddd">D × 3</option>'+
-      '<option value="ccc">C × 3</option><option value="bbb">B × 3 · на этот бой</option></select></label>'+
+      '<option value="ccc">C × 3</option><option value="bbb">B × 3</option></select></label>'+
       '<div class="line" data-legacy><label><input type="checkbox" data-opt="ult">Ульта <span data-for="free">CDE</span></label>'+
       '<select data-opt="combo" data-for="max pace" aria-label="Состав ульты"><option value="cde">CDE · поддержка</option><option value="ccc">CCC · урон</option></select></div>'+
       '<div class="checks"><label data-legacy><input type="checkbox" data-opt="refill">Подбирать и заменять слоты ульты</label>'+
@@ -2947,6 +3159,8 @@
       '<div class="stat"><small>Заряд ульты</small><div class="line"><b data-energy-info>—</b>'+
       '<span class="gems" role="img" data-slots-view><i></i><i></i><i></i></span></div>'+
       '<div class="meter" aria-hidden="true"><i data-charge></i></div></div></div>'+
+      '<div data-estimate><div class="forecast"><span>Прогноз урона</span><span>≈ <b data-dps>—</b> / с</span>'+
+      '<span>≈ <b data-dpm>—</b> / мин</span></div><small data-basis></small><small data-actual></small></div>'+
       '<div class="line recent"><small>Последняя команда</small><span data-last></span><span data-weak></span></div>'+
       '<p data-rate data-for="pace"></p></div></div><p data-fallback></p>'+
       '<details><summary><span class="label">'+deck+'Лимиты и остатки карт</span><span class="list-ranks">'+
@@ -2963,6 +3177,13 @@
     services.attach(ui);
     autoStart.attach();
     updateOptions();
+    $(ui,'fieldset').addEventListener('input',event=>{
+      const el=event.target;
+      if(el.type==='number' && el.validity.valid && (el.value==='' || int(el.value)!=null)){
+        saveOptions();
+        schedule(0);
+      }
+    });
     $(ui,'fieldset').addEventListener('change',event=>{
       if (!event.target.matches('[data-opt],[data-rank]') || !saveOptions()) return;
       if (job) closeOurDeck();
@@ -2975,7 +3196,7 @@
     defense.value=smartDefense?'smart':'manual';
     defense.onchange=()=>{
       smartDefense=defense.value==='smart';
-      try { GM_setValue(defenseKey,defense.value); } catch { /* current tab only */ }
+      remember({defense:defense.value});
       switchAfter=0;
       if (job) closeOurDeck();
       if (running) records?.diagnostic(mode,smartDefense?'PvP · Умная защита':'PvP · Ручная защита');
@@ -2983,23 +3204,31 @@
       schedule(0);
     };
     $(ui,'[data-guard-spend]').onchange=event=>{
-      guardPermit=event.target.checked?activeID(arena()):null;
+      remember({spend:event.target.checked});
       if (job) closeOurDeck();
       lifecycle?.changed();
       schedule(0);
     };
     $(ui,'[data-toggle]').onclick=()=>running||starting?stop():start();
-    $(ui,'[data-fold]').onclick=event=>{
+    function fold(value){
       const main=$(ui,'main');
-      main.hidden=!main.hidden;
+      main.hidden=value;
       $(ui,'section').dataset.folded=String(main.hidden);
-      event.currentTarget.setAttribute('aria-expanded',String(!main.hidden));
-      event.currentTarget.setAttribute('aria-label',main.hidden?'Развернуть':'Свернуть');
-    };
+      $(ui,'[data-fold]').setAttribute('aria-expanded',String(!main.hidden));
+      $(ui,'[data-fold]').setAttribute('aria-label',main.hidden?'Развернуть':'Свернуть');
+    }
+    fold(!!prefs.folded);
+    $(ui,'[data-fold]').onclick=()=>{fold(!$(ui,'main').hidden);remember({folded:$(ui,'main').hidden});};
+    const limits=$(ui,'details');
+    limits.open=!!prefs.limitsOpen;
+    limits.ontoggle=()=>{if(!!prefs.limitsOpen!==limits.open)remember({limitsOpen:limits.open});};
+    $(ui,'[data-economy]').onclick=()=>$(ui,'[data-mode=free]').click();
+    $(ui,'[data-accept]').onclick=()=>{remember({notice:false,explicit:true});$(ui,'[data-mode-note]').hidden=true;};
     for (const b of $$(ui,'[data-mode]')) b.onclick=()=>{
       if (starting || checking || mode===b.dataset.mode || !saveOptions()) return;
       if (job) closeOurDeck();
       mode=b.dataset.mode;
+      remember({mode,explicit:true,notice:false});
       cfg=loadOptions(mode);
       lifecycle?.changed();
       if (running) records?.diagnostic(mode,'Режим · '+modes[mode]);
