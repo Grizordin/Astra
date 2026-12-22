@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AnimeSSS — Астра · Автобой PvE
 // @namespace    https://animesss.tv/
-// @version      1.9.0
+// @version      1.10.0
 // @description  Автобой PvE и PvP. При первом входе на каждой версии отправляет в Discord ник, клуб, сайт, версию, IP, страну и User-Agent. Журнал и счёт PvP уходят в Cloudflare после боя.
 // @homepageURL  https://github.com/Grizordin/Astra
 // @supportURL   https://github.com/Grizordin/Astra/issues
@@ -467,10 +467,8 @@
       const prefix=original.split(' · ')[0]+' · ';
       if(s.current?.cardsAllowed===false)return prefix+'карты недоступны на арене';
       if(locks?.cards>at)return prefix+'проверка расхода карт, осталось '+Math.ceil((locks.cards-at)/1000)+' с';
-      if(mode==='free' && !s.weak)return prefix+'экономия';
       const labels=new Set();
       for(const r of ['c','d','e']){
-        if(mode==='free' && r!==s.weak)continue;
         if(s.cooling?.[r])labels.add('откат');
         else if(s.stock?.[r]==null)labels.add('запас неизвестен');
         else if(s.stock[r]<=cfg.keep[r])labels.add(s.stock[r]?'резерв':'нет карт');
@@ -496,7 +494,7 @@
       const msg=String(error?.code||'')+' '+String(error?.message||error?.error||'').slice(0,350);
       if (/rank_cooldown|откат ранга|ранг.{0,24}откат/i.test(msg)) return 'откат ранга';
       if (/lane_(lock|busy|cooldown)|союзник|на (этом )?пути|команд.{0,18}откат|лини.{0,16}занят/i.test(msg)) return 'занят путь команды';
-      if (/недостаточно.{0,14}карт|не хват.{0,12}карт|insufficient_cards|invalid_card|экземпляр/i.test(msg)) return 'карты недоступны';
+      if (/недостаточно.{0,26}карт|не хват.{0,26}карт|нет.{0,15}свободн.{0,10}карт|insufficient_cards|invalid_card|экземпляр/i.test(msg)) return 'карты недоступны';
       if (/энерги|заряд|energy/i.test(msg)) return 'не хватает заряда';
       if (/rate_limit|too many|слишком част|лимит запросов/i.test(msg) || error?.status===429) return 'лимит запросов';
       if (/battle_end|battle_finished|бой.{0,18}(заверш|окончен)/i.test(msg)) return 'бой завершён';
@@ -508,7 +506,7 @@
       const m=latest;
       if(!m || m.issuedAt!==issuedAt || !active || active.sealed)return;
       if(status==='accepted' || (m.traced && status==='counters')){latest=null;return;}
-      const label={refused:'Отказ сервера',cooldown:'Откат ранга',uncertain:'Нет подтверждения',
+      const label={refused:'Отказ сервера',missing:'Проверка не нашла действие',cooldown:'Откат ранга',uncertain:'Нет подтверждения',
         counters:'Изменились счётчики',disconnected:'Связь прервана'}[status];
       if(!label || m.logged===status)return;
       m.logged=status;
@@ -516,7 +514,7 @@
         method:m.kind==='beam'?'basic':m.kind==='card'?'supply':'ultimate',
         rank:m.rank,qty:m.qty,combo:m.combo,weak:m.weak,energy:m.energy,
         reason:(label+' · '+m.reason+(status==='refused'?' · '+refusal(error):'')).slice(0,100)}]);
-      if(status==='refused'||status==='cooldown')latest=null;
+      if(status==='refused'||status==='cooldown'||status==='missing')latest=null;
     }
     // Sum repeated waits in half-minute windows. Keep disconnects, settings,
     // battle actions and refusals as individual records with their own times.
@@ -714,24 +712,27 @@
         let shared=null, viewer={}, ownRev=0, delay=0, rankReady={}, check;
         // The new arena can omit spent_b. Start a local budget only from a confirmed
         // zero-action snapshot. An attempted cast reserves three even if its receipt is lost.
-        let initialB=null, reservedB=0, confirmedB=0, budgetB=null;
+      let initialB=null, reservedB=0, confirmedB=0, budgetB=null, witnessedStart=false;
         const bEvents=new Set();
         document.addEventListener('visibilitychange',()=>{
-          if(document.hidden && shared?.battle?.status==='battle')initialB=budgetB=null;
+        if(document.hidden && shared?.battle?.status==='battle'){initialB=budgetB=null;witnessedStart=false;}
         });
         function estimateB(s){
           if(int(viewer.spent_b)!=null)return;
           const stock=int(viewer.inventory?.counts?.b);
-          if(s.resync && shared?.battle?.status==='battle')initialB=budgetB=null;
-          if(initialB===null && s.viewer?.joined && s.viewer.action_count===0 && stock!=null)initialB=stock;
-          if(initialB===null)return;
+        if(s.resync && shared?.battle?.status==='battle'){initialB=budgetB=null;witnessedStart=false;}
+        if(s.viewer?.joined && !s.viewer.spectator && s.viewer.action_count===0){
+          witnessedStart=true;
+          if(initialB===null && stock!=null)initialB=stock;
+        }
+        if(!witnessedStart)return;
           for(const e of s.events){
             if(e?.user_id!==viewer.user_id || e.kind!=='ultimate' || e.data?.rank!=='b' ||
               !int(e.id) || bEvents.has(e.id))continue;
             confirmedB+=3;
             bEvents.add(e.id);
           }
-          budgetB=Math.max(budgetB||0,confirmedB,reservedB,stock==null?0:initialB-stock);
+        budgetB=Math.max(budgetB||0,confirmedB,reservedB,stock==null||initialB==null?0:initialB-stock);
         }
         function clocks(data) {
           if(int(data.rank_cooldown_ms)!=null)delay=int(data.rank_cooldown_ms);
@@ -752,11 +753,13 @@
         const next=fields(v,'user_id club_id joined no_hero spectator side lane_no ready_at_ms ultimate_ready_at_ms energy damage action_count spent_e spent_d spent_c spent_b');
         if ('hero' in v) next.hero=fields(v.hero,'attack_bonus_bps strike_power defense_bonus_bps shield_power');
       if ('series_first' in v) next.series_first=lowerRank(v.series_first);
+      if ('series_second' in v) next.series_second=lowerRank(v.series_second);
       if ('series_rank' in v) next.series_rank=lowerRank(v.series_rank);
           if (v.tactics) next.tactics=fields(v.tactics,'awake_ms');
           if (v.inventory){
             const inv=v.inventory;
             next.inventory={...fields(inv,'closed compact counts_pending'),counts:fields(inv.counts,'e d c b'),measuredAt:at};
+            if(Array.isArray(inv.ready))next.inventory.ready=inv.ready.slice(0,3).map(x=>x===true);
             if(Array.isArray(inv.slots))next.inventory.slots=inv.slots.slice(0,3).map(x=>lowerRank(x?.rank||x));
           }
           viewer={...viewer,...next};
@@ -820,6 +823,7 @@
           try{
             if(!/^battle_(state|receipt|basic|supply(?:_card)?|ultimate|slots|signal|join|set_hero|move|repair(?:_card)?|shield)$/.test(action))return task;
             let meta,reservation=null;
+            if(action==='battle_supply' && +args?.quantity===3)observeSiteSeries(root,args);
             const stamp=pending?.time;
             if(action==='battle_receipt'){
               meta=check?.meta;
@@ -861,7 +865,7 @@
               }
               if(meta?.issuedAt){
                 statusOfRequest(meta,refused?'refused':'unknown');
-                journal.outcome(meta.issuedAt,refused?(e?.rankCooldown?'cooldown':'refused'):'disconnected',e);
+            journal.outcome(meta.issuedAt,refused?(action==='battle_receipt'?'missing':e?.rankCooldown?'cooldown':'refused'):'disconnected',e);
               }
               if(e?.rankCooldown){clocks(e.rankCooldown);emit(int(e.rankCooldown.server_time_ms));}
               if(refused && check?.meta===meta)check=null;
@@ -1154,14 +1158,7 @@
       // The last selection may still be recoverable even from a finished 1.8 battle.
       prefs=readPrefs();
       if(!prefs.explicit){
-        const selected=p.mode==='free'?'pace':p.mode;
-        if(p.bbb && !preferences.getItem(modeKey(selected))){
-          const prior=loadOptions(selected);
-          prior.quickCombo='bbb';storeMode(selected,prior);
-        }
-        remember({mode:selected,explicit:true,notice:p.mode==='free',
-          ...(k===scheduled && prefs.auto==null?{auto:true}:{}),
-          ...(p.guardSpend && prefs.spend==null?{spend:true}:{})});
+        remember({explicit:true,...(k===scheduled && prefs.auto==null?{auto:true}:{})});
       }
       const migrated={...p,mode:prefs.mode,schema:settingsRevision,guardSpend:!!prefs.spend,
         bbb:loadOptions(prefs.mode).quickCombo==='bbb'};
@@ -1171,7 +1168,7 @@
       if(settingsRevision===1 && !prefs.explicit){
         const root=arena(), who=root?.dataset.userId||player().nick;
         const prev=[scheduled,active].map(k=>[k,get(k)]).filter(([,p])=>
-          p && who && p.who===String(who) && !p.schema && !held(p) && Object.hasOwn(modes,p.mode))
+          p && who && p.who===String(who) && !p.schema && !held(p) && (p.mode==='free'||Object.hasOwn(modes,p.mode)))
           .sort((a,b)=>Number(b[1].id===activeID(root))-Number(a[1].id===activeID(root)) || b[1].at-a[1].at)[0];
         if(prev && migrate(...prev)){
           mode=prefs.mode;cfg=loadOptions(mode);
@@ -1248,7 +1245,7 @@
         const p=get(k);
         if(!p || (p.schema??1)!==settingsRevision)continue;
         if(s.at>=p.end || (s.terminal && same(p,here))){if(!held(p))put(k,null);continue;}
-        if(!same(p,here) || !Object.hasOwn(modes,p.mode) || s.at>=here.end)continue;
+        if(!same(p,here) || !(p.mode==='free'||Object.hasOwn(modes,p.mode)) || s.at>=here.end)continue;
         if(!p.schema && !held(p)){
           saved=migrate(k,p);
           if(!saved){tip.textContent=problem;return;}
@@ -1283,7 +1280,7 @@
           mode!==settings.mode || prefs.spend!==settings.spend || prefs.defense!==settings.defense){
         planned=saved;
         prefs=settings;
-        mode=settings.mode;
+        mode=Object.hasOwn(modes,settings.mode)?settings.mode:'pace';
         cfg=loadOptions(mode);
         smartDefense=settings.defense==='smart';
         $(ui,'[data-defense-mode]').value=smartDefense?'smart':'manual';
@@ -1315,9 +1312,9 @@
     const club=Array.from(document.querySelectorAll('a[href*="/clubs/"]')).find(a=>a.textContent.trim()==='Мой клуб');
     return {nick:nick.trim(),clubId:club?.pathname?.match(/^\/clubs\/(\d+)/)?.[1]};
   }
-  const journal=astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.9.0',battle:inBattle,identity:player});
+  const journal=astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.10.0',battle:inBattle,identity:player});
   const preferences=astraPreferences(), autoStart=astraAutoStart();
-  const services=astraServices({version:'1.9.0',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
+  const services=astraServices({version:'1.10.0',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
   if(!inBattle)return;
   const site=typeof unsafeWindow!=='undefined'?unsafeWindow:window;
   const ranks = ['e', 'd', 'c'];
@@ -1326,7 +1323,7 @@
   const quickArena = root => root?.dataset.quickRank === 'true' ||
     (root?.dataset.quickRank !== 'false' && !!root?.querySelector('[data-war-ranks]:not([hidden]) [data-war-rank]'));
   function effective(s, options) {
-    if (s.guarding && !s.guardSpend) return {...options,ult:false,combo:'',weakOnly:false};
+    if (s.guarding && !s.guardSpend) return {...options,ult:false,combo:''};
     if (!s.quick) return options;
     const combo=options.quickCombo;
     const ult=quickOptions.includes(combo) && combo!=='off';
@@ -1334,7 +1331,7 @@
   }
   const cost = { e: 1, d: 1.8, c: 3.3 };
   const defaultPower = { e: 300, d: 600, c: 1200 };
-  const modes = {free:'Экономия', pace:'Смешанный', max:'Максимум'};
+  const modes = {pace:'Смешанный', max:'Максимум'};
   const lowerRank = value => typeof value === 'string' && /^[cde]$/i.test(value) ? value.toLowerCase() : '';
   const number = x => (typeof x === 'number' || typeof x === 'string' && /^\d+$/.test(x)) &&
     Number.isFinite(+x) && +x >= 0 ? +x : null;
@@ -1360,10 +1357,17 @@
     const account=accountName() || (typeof player==='function' && player().nick) || root.dataset.userId || '';
     panelKey='astra:panel:'+settingsRevision+':'+account;
     prefs=readPrefs();
-    if(!Object.hasOwn(modes,prefs.mode) || (prefs.mode==='free' && !prefs.explicit))
+    if(prefs.damagePreset!==1){
+      // Reset both profiles once per account, independently of the current battle.
+      for(const name of Object.keys(modes))storeMode(name,defaults(name));
+      remember({damagePreset:1,mode:'max',notice:true,defense:'manual',spend:false,
+        folded:false,limitsOpen:false,explicit:prefs.auto!=null});
+    }
+    if(!Object.hasOwn(modes,prefs.mode))
       remember({mode:'pace',notice:true});
     mode=prefs.mode;
     cfg=loadOptions(mode);
+    if(mode!=='pace')loadOptions('pace'); // Migrate an inactive mixed profile too.
     smartDefense=prefs.defense==='smart';
     if(settingsRevision===1 && prefs.defense==null){
       try { smartDefense=GM_getValue('astra:pvp:defense:v1','manual')==='smart'; } catch {}
@@ -1375,8 +1379,9 @@
   }
   function defaults(mode) {
     return {
-      ult:true, combo:mode === 'max' ? 'ccc' : 'cde', refill:true, weakOnly:false,
-      batch:true, weakFirst:false, margin:15,
+      ult:true, combo:mode === 'max' ? 'ccc' : 'cde', refill:true,
+      batch:true, siteSeries:true, weakFirst:false, margin:15, minDps:mode==='pace'?900:0,
+      ...(mode==='pace'?{minDpsRevision:1}:{}),
       quickCombo:mode==='max'?'bbb':'off',
       limit:{e:null,d:null,c:null,b:null}, keep:{e:0,d:0,c:0,b:0}
     };
@@ -1387,14 +1392,21 @@
       const saved=preferences.getItem(modeKey(mode));
       const stored = JSON.parse(saved ?? (settingsRevision===1?preferences.getItem(configKey + '.' + mode):null));
       if (!stored) return prefs;
-      for (const k of ['ult','refill','weakOnly','batch','weakFirst']) {
+      for (const k of ['ult','refill','batch','siteSeries','weakFirst']) {
         if (typeof stored[k] === 'boolean') prefs[k] = stored[k];
       }
-      if (mode!=='free' && ['ccc','cde'].includes(stored.combo)) prefs.combo = stored.combo;
+      if (['ccc','cde'].includes(stored.combo)) prefs.combo = stored.combo;
       // Existing opt-outs and support-only preferences never migrate to paid damage.
       if (quickOptions.includes(stored.quickCombo)) prefs.quickCombo=stored.quickCombo;
       else if (!prefs.ult || prefs.combo!=='ccc') prefs.quickCombo='off';
       prefs.margin = bounded(stored.margin,0,90,15);
+      if (mode==='pace') {
+        // Reset only the target once. Preserve a subsequent explicit zero.
+        if(stored.minDpsRevision===prefs.minDpsRevision)
+          prefs.minDps=bounded(stored.minDps,0,99999,prefs.minDps);
+        else if(saved!=null)
+          storeMode(mode,{...stored,minDps:prefs.minDps,minDpsRevision:prefs.minDpsRevision});
+      }
       for (const r of stockRanks) {
         prefs.limit[r] = int(stored.limit?.[r]);
         prefs.keep[r] = int(stored.keep?.[r]) ?? 0;
@@ -1418,7 +1430,7 @@
       const falling=Math.max(0,-(team||0));
       const need=gap>0 && s.left<=margin+3 ? Infinity :
         gap+falling*horizon>0 ? Math.max(0,gap/horizon+falling) : 0;
-      return {team,goal,gap,need};
+      return {team,goal,gap,need,netTarget:Math.max(0,Math.ceil(gap/s.left))};
     }
     if (!(s.hp > 0 && s.maxHP >= s.hp && s.left > 0 && s.duration > 0)) return null;
     const time = Math.max(1, s.left - margin);
@@ -1441,6 +1453,18 @@
     return { need, team, goal, gap };
   }
 
+  // Smooth the player's own damage over a short window. A burst can pay for a few
+  // basic hits. The team's required contribution always wins if it is higher.
+  function personalGoal(s,history,minimum) {
+    if (!minimum || s.guarding) return 0;
+    const first=history[0],last=history.at(-1);
+    if (!first || !last || first.mine==null || last.mine==null || last.mine<first.mine) return minimum;
+    const dt=(last.at-first.at)/1000;
+    if (dt<2) return minimum;
+    const debt=minimum*dt-(last.mine-first.mine);
+    return Math.max(0,minimum+debt/Math.min(dt,5));
+  }
+
   function available(s, cfg, r) {
     const spent = s.spent[r], limit = cfg.limit[r];
     const budget = limit == null ? Infinity : spent == null ? 0 : Math.max(0,limit-spent);
@@ -1450,16 +1474,30 @@
       return Math.min(budget,1);
     return Math.min(budget,Math.max(0,(s.stock[r] ?? 0) - cfg.keep[r]));
   }
+  function ultShortage(s,cfg) {
+    const r=cfg.combo?.[0];
+    if(!stockRanks.includes(r) || cfg.combo!==r.repeat(3))return 'Выберите ранг ульты';
+    const name=cfg.combo.toUpperCase();
+    if(s.cooling[r])return 'Откат ранга '+r.toUpperCase();
+    if(cfg.limit[r]!=null){
+      if(cfg.limit[r]<3)return name+' · для ульты нужен лимит от 3 карт';
+      if(s.spent[r]==null)return name+' · жду счётчик расхода для лимита';
+      if(cfg.limit[r]-s.spent[r]<3)return name+' · лимит не позволяет потратить 3 карты';
+    }
+    if(s.stock[r]==null)return name+' · жду подтверждения запаса';
+    const n=s.stock[r];
+    if(n<3)return name+' · доступно '+n+' из 3 карт';
+    if(n-cfg.keep[r]<3)return name+' · 3 карты затронут резерв';
+    return '';
+  }
   function canAffordUlt(s, cfg) {
     if (s.quick) {
-      const r=cfg.combo[0];
-      return stockRanks.includes(r) && cfg.combo===r.repeat(3) && s.quickStock?.[r]>=3 &&
-        available(s,cfg,r)>=3 && !s.cooling[r];
+      return !ultShortage(s,cfg);
     }
     return ranks.every(r => {
       const quantity = cfg.combo.split(r).length-1;
       if (!quantity) return true;
-      if (s.open?.[r]!=null && s.open[r]<quantity) return false;
+      if (s.open?.[r]!=null && s.open[r]<quantity && s.current?.counts?.[r]==null) return false;
       if (cfg.limit[r] != null && (s.spent[r] == null || s.spent[r]+quantity > cfg.limit[r])) return false;
       const reserved = s.slots.split(r).length-1;
       if (s.stock[r] == null) return reserved >= quantity && cfg.keep[r] === 0;
@@ -1475,14 +1513,13 @@
     if (s.guarding && !s.guardSpend) return free('Бесплатный щит');
     const pace = mode === 'pace' ? s.pace : null;
     const beam = s.beam * (s.awake ? 1.5 : 1) * s.multiplier;
-    const needed = pace ? pace.need * s.interval : 0;
-    const useCards = mode === 'max' || (mode === 'pace' && needed > beam * 1.06) ||
-      (mode === 'free' && cfg.weakOnly && !!s.weak && !s.awake);
-    // An awarded series is independent of the hand. Spending it opens the
-    // next pair immediately. Never substitute a different rank or quantity.
+    const floor=mode==='pace' && !s.guarding && cfg.minDps ? (s.personalNeed??cfg.minDps) : 0;
+    const needed = Math.max(pace?.need??0,floor)*s.interval;
+    const useCards = mode === 'max' || (mode === 'pace' && (needed > beam * 1.06 || floor*s.interval>beam));
+    // An awarded series is independent of the hand. Spending it starts the next cycle. Never substitute a different rank or quantity.
     const award=s.series?.rank;
-    const trio=award && s.series.ready && !s.handOnly && cfg.batch && mode!=='free' &&
-      s.maxBatch>=3 && !s.cooling?.[award] && available(s,cfg,award)>=3 ?
+    const trio=award && s.series.ready && !s.handOnly && cfg.batch &&
+      s.maxBatch>=3 && !s.cooling?.[award] && canSpendSeries(s,cfg,award) ?
       {kind:'card',rank:award,count:3,award:true,cost:3*cost[award],
         power:3*s.power[award]*s.multiplier*(s.weak===award?s.weakFactor:1),
         reason:'Серия ×3 '+award.toUpperCase()} : null;
@@ -1496,21 +1533,20 @@
     }
     if (trio && mode==='max') return trio;
     if (!useCards) return free(s.awake ? 'Усиленный луч' :
-      mode === 'pace' ? !pace ? 'Нет данных о темпе' : pace.team == null ? 'Замер темпа' : 'Клуб успевает' : 'Экономия');
+      !pace ? 'Нет данных о темпе' : pace.team == null ? 'Замер темпа' : 'Клуб успевает');
     const choices = trio && trio.power>beam ? [trio] : [];
+    const seek=s.series && !award && cfg.batch && !s.guarding ?
+      new Set([...(s.series.used||[]),s.series.first].filter(Boolean)) : null;
     for (const r of ranks) {
       if (s.cooling?.[r]) continue;
-      if (mode === 'free' && s.weak !== r) continue;
-      // Optional weakness attacks must leave one complete CDE for the team.
-      const reserve = mode==='free' && cfg.ult ? cfg.combo.split(r).length-1 : 0;
       const onlyHand=!!s.series || s.stock[r]==null || s.handOnly;
-      const max = Math.min(available(s,cfg,r)-reserve, s.maxBatch, mode === 'free' || !cfg.batch || onlyHand ? 1 : 3);
+      const max = Math.min(available(s,cfg,r), s.maxBatch, !cfg.batch || onlyHand ? 1 : 3);
       const single = s.hand.includes(r);
       if (onlyHand && !s.exactHand?.includes(r)) continue;
       for (let count=1; count<=max; count++) {
         if (!s.batch && !(count === 1 && single)) continue;
         const power = s.power[r] * count * s.multiplier * (s.weak === r ? s.weakFactor : 1);
-        if (power <= beam && mode !== 'free') continue;
+        if (power <= beam && !(seek?.size===2 && !seek.has(r))) continue;
         choices.push({kind:'card', rank:r, count, power, cost:cost[r]*count, ...(onlyHand?{exact:true}:{}),
           reason:(onlyHand?'Из руки ':count > 1 ? 'Серия ' : 'Карта ') + count + ' ' + r.toUpperCase() + (s.weak === r ? ' · слабость' : '')});
       }
@@ -1518,9 +1554,12 @@
     if (!choices.length) return free('Нет подходящих карт или достигнут лимит');
     const strongest = (a,b) => b.power-a.power || a.cost-b.cost;
     choices.sort(strongest);
-    if (mode==='max' && cfg.batch && !s.guarding && s.series?.first && !s.series.rank) {
-      const other=choices.filter(o=>o.rank!==s.series.first);
-      if (other.length) return (cfg.weakFirst && other.find(o=>o.rank===s.weak)) || other[0];
+    if (seek?.size && seek.size<3) {
+      const fresh=choices.filter(o=>!seek.has(o.rank));
+      if (fresh.length) {
+        if(mode==='max')return (cfg.weakFirst && fresh.find(o=>o.rank===s.weak)) || fresh[0];
+        choices.splice(0,choices.length,...fresh);
+      }
     }
     if (mode === 'pace') {
       const enough = choices.filter(o => o.power >= needed);
@@ -1530,6 +1569,16 @@
     return choices[0];
   }
 
+  function canSpendSeries(s,cfg,r){
+    if(s.stock[r]!=null)return available(s,cfg,r)>=3;
+    if(s.series?.autoControl && !s.current?.seriesStock?.[r])return false;
+    // The old native button can confirm one exact award while background counts
+    // are still pending. It cannot prove a reserve or a remaining limit.
+    const limit=cfg.limit[r];
+    return s.series?.rank===r && s.series.ready && !cfg.keep[r] &&
+      (limit==null || (s.spent[r]!=null && s.spent[r]+3<=limit));
+  }
+
   // Average rates over a ten-minute fight. The two measured limits come from the
   // 21 Dec shadow runs. The mixed trial changed tactics, it was not pace mode.
   function estimateDamage(s,mode,options){
@@ -1537,7 +1586,9 @@
     const opt=effective(s,options), live=s.current;
     const cooldown=(live?.cooldown||1000)/1000;
     const freeHit=s.noHero?0:s.beam*(484+96*1.5)/580;
-    const freeCount=600/(cooldown+20/580);
+    // The observed interval includes normal network overhead. Do not add it twice.
+    const observed=s.measuredInterval||0;
+    const freeCount=600/Math.max(cooldown+20/580,observed);
     const freeDamage=freeCount*freeHit;
     const budget={}, estimated=r=>s.stock[r]==null || opt.limit[r]!=null && s.spent[r]==null;
     for(const r of stockRanks){
@@ -1545,22 +1596,24 @@
       const limit=opt.limit[r]==null?Infinity:Math.max(0,opt.limit[r]-(s.spent[r]??0));
       budget[r]=Math.min(stock,limit);
     }
-    const paid=mode!=='free'||opt.weakOnly, active=opt.ult&&(opt.refill||opt.combo===s.slots);
+    const active=opt.ult&&(opt.refill||opt.combo===s.slots);
     const weak=s.current?.weak;
     const cycle=weak?.cycle||s.weak||'';
     const factor=weak?.factor||s.weakFactor||1;
     const share=r=>cycle?cycle.toLowerCase().split(r).length-1:0;
     const uptime=weak?Math.min(1,weak.duration/weak.period):s.weak?1:0;
-    const unknown=(paid && ranks.some(r=>estimated(r) && budget[r]>0)) ||
+    const unknown=(ranks.some(r=>estimated(r) && budget[r]>0)) ||
       (active && [...opt.combo].some(r=>estimated(r) && budget[r]>0));
-    const cards=paid && live?.cardsAllowed!==false && ranks.some(r=>budget[r]>0);
-    const usable=cards && (mode!=='free'||ranks.some(r=>budget[r]&&share(r)));
+    const cards=live?.cardsAllowed!==false && ranks.some(r=>budget[r]>0);
+    const usable=cards;
     const combos=active && live?.ultAllowed!==false && (mode!=='pace'||usable);
     const r=opt.combo?.[0], same=r && opt.combo===r.repeat(3);
     const baseUlt={b:13392,c:9936,d:8208,e:7344};
     const cast=(s.castMs??2400)/1000;
-    const interval=cooldown+(usable && opt.batch && mode!=='free'?13.8/555:20/580);
-    const chargeSeconds=Math.ceil((live?.cost||100)/(usable && mode!=='free'?12:8))*interval;
+    const seriesEnabled=opt.batch && !(s.series?.autoControl && !s.series.keyboard && !siteControls(s,opt));
+    const overhead=usable && seriesEnabled?(s.pvp && s.series?.threeRanks?15.8/553:13.8/555):20/580;
+    const interval=Math.max(cooldown+overhead,observed);
+    const chargeSeconds=Math.ceil((live?.cost||100)/(usable?12:8))*interval;
     const ultPeriod=Math.max((live?.ultCooldown??45000)/1000,chargeSeconds)+cast;
     let casts=combos && (usable||freeHit) ? Math.max(0,1+Math.floor((600-chargeSeconds-cast)/ultPeriod)) : 0;
     if(casts){
@@ -1571,21 +1624,20 @@
     let total=casts*(same?(live?.ultPower?.[r]??baseUlt[r]):0);
     const power=r=>s.power[r]*(1+(factor-1)*uptime*share(r)/Math.max(1,cycle.length));
     let left=turns;
-    // Weakness-only attacks have no series. A single rank cannot be hit during its cooldown.
     const rankSlots=Math.min(turns,600000/(s.rankDelay||1));
-    if(usable && mode==='free'){
-      for(const key of ranks){
-        const qty=Math.min(budget[key],rankSlots*uptime*share(key)/cycle.length,left);
-        total+=qty*s.power[key]*factor;
-        left-=qty;
-      }
-    }else if(usable){
-      const triples=opt.batch && s.maxBatch>=3 && !s.handOnly;
-      const single=triples?{c:161,d:136,e:80}:{c:22,d:24,e:12};
-      const triple={c:52,d:57,e:56};
+    if(usable){
+      const triples=seriesEnabled && s.maxBatch>=3 && !s.handOnly;
+      // The PvE arena awarded fewer triples than the shadow trial. Use confirmed
+      // card hits in max mode from battle 60, without extrapolating to PvP.
+      const field=triples && s.series && !s.pvp;
+      // Three-rank PvP proxy: Dec 22 shadow trial, 540 card actions + 13 BBB.
+      const modern=triples && s.series?.threeRanks;
+      const single=field?{c:336,d:340,e:277}:modern?{c:162,d:126,e:126}:triples?{c:161,d:136,e:80}:{c:22,d:24,e:12};
+      const triple=field?{c:46,d:34,e:34}:modern?{c:42,d:47,e:37}:{c:52,d:57,e:56};
       // A blocked award eventually stops the chain. Allow only the part that
       // the smallest remaining rank budget can support, then model singles.
-      const scale=triples?Math.min(turns/542,...ranks.map(k=>budget[k]/(single[k]+3*triple[k]))):0;
+      const sample=ranks.reduce((n,k)=>n+single[k]+triple[k],0);
+      const scale=triples?Math.min(turns/sample,...ranks.map(k=>budget[k]/(single[k]+3*triple[k]))):0;
       const used={};
       for(const k of ranks){
         used[k]=triple[k]*scale;
@@ -1610,7 +1662,8 @@
     total+=Math.max(0,left)*freeHit;
     if(!usable && !casts)total=freeDamage;
     const hi=Math.max(0,total/600), lo=mode==='pace'?Math.min(freeDamage/600,hi):hi;
-    return {lo,hi,unknown,casts};
+    return {lo,hi,unknown,casts,field:!!(usable && s.series && !s.pvp &&
+      seriesEnabled && s.maxBatch>=3 && !s.handOnly)};
   }
 
   // Only small numerical fields from the game's normal state update are kept
@@ -1669,12 +1722,16 @@
     const closed=inv.closed || v.spectator || ['finished','settling','cancelled'].includes(b.status);
     const counts=byRank(r=>closed||inv.counts_pending?null:int(inv.counts?.[r]));
     const measured=byRank(r=>counts[r]!=null?(int(inv.measuredAt)??stamp):null);
-    if (!closed && previous && (inv.counts_pending || inv.compact)) {
+    if (!closed && previous) {
       for (const r of stockRanks) {
         const prev=previous.measured[r];
-        if (counts[r]!=null || prev==null || stamp-prev>90000 ||
-            spent[r]==null || previous.spent[r]==null || spent[r]<previous.spent[r]) continue;
-        counts[r]=Math.max(0,previous.counts[r]-(spent[r]-previous.spent[r]));
+        const used=spent[r]??(r==='b'?int(data.budgetB):null);
+        const before=previous.spent[r]??(r==='b'?previous.budgetB:null);
+        if (counts[r]!=null || prev==null || stamp-prev>90000) continue;
+        const unchanged=previous.actionCount!=null && previous.actionCount===int(v.action_count);
+        const delta=used!=null && before!=null ? used-before : unchanged?0:null;
+        if(delta==null || delta<0)continue;
+        counts[r]=Math.max(0,previous.counts[r]-delta);
         measured[r]=prev;
       }
     }
@@ -1688,6 +1745,8 @@
       id:+b.id, at:stamp, seen:clock(), revision:number(b.revision), phase:b.status, mode:b.mode,
       joined:v.joined, spectator:v.spectator, side:v.side, lane:int(v.lane_no), duration:number(b.ends_at_ms)-number(b.starts_at_ms),
       start:number(b.starts_at_ms), end:number(b.ends_at_ms), hp:number(b.hp), maxHP:number(b.max_hp),
+      seriesStock:byRank(r=>r!=='b' && inv.ready?.['edc'.indexOf(r)]===true),
+      attackMaxHP:number(b.attack_max_hp),
       attackHP:number(b.attack_hp),duel:b.duel_damage,crystal:b.crystal,
       attackScore:number(data.teams?.attack?.total_damage),defendScore:number(data.teams?.defend?.total_damage),
       shield:int(home?.shield),shieldAt:int(data.lanesAt)??stamp,
@@ -1696,7 +1755,8 @@
       guardCast:bounded(u.defense_cast_ms,0,15000,2400),
       ready:number(v.ready_at_ms), ultReady:number(v.ultimate_ready_at_ms), charge:number(v.energy),
       spent,counts,measured,owner,inventoryPending:!!inv.counts_pending,damage:number(v.damage), actionCount:int(v.action_count), noHero:v.no_hero===true,
-      first:lowerRank(v.series_first),award:lowerRank(v.series_rank),ultCooldown:bounded(u.cooldown_ms,0,180000,45000),
+      first:lowerRank(v.series_first),second:lowerRank(v.series_second),seriesKnown:'series_second' in v,
+      award:lowerRank(v.series_rank),ultCooldown:bounded(u.cooldown_ms,0,180000,45000),
       explicitLock:int(u.lane_lock_ms)!=null,
       budgetB:int(data.budgetB),
       rankDelay:bounded(data.rank_cooldown_ms,0,60000,0),
@@ -1823,9 +1883,20 @@
     if (!three && !$(root,'[data-strike-controls]')) return null;
     const rank=lowerRank(text(three).match(/^[×x]\s*3\s*([edc])$/i)?.[1]);
     const guide=text($(root,'[data-strike-guide]'));
-    const first=lowerRank(guide.match(/кроме\s+([edc])/i)?.[1]) || (!guide && current?.first) || '';
-    // The game auto-selects a new award. Only trust the actionable button.
-    return {rank,first,ready:!!rank && enabled(three) && (!current?.award || current.award===rank)};
+    const progress=guide.match(/^(?:Авто\s*·\s*)?([012])\s*\/\s*3\b/i);
+    const missing=guide.toLowerCase().match(/\b[edc]\b/g)||[];
+    const shown=progress && new Set(missing).size===3-Number(progress[1])
+      ? ranks.filter(r=>!missing.includes(r)) : null;
+    const used=shown ?? (current?.seriesKnown?[current.first,current.second].filter(Boolean):null);
+    const first=used?.[0] || (!used && (lowerRank(guide.match(/кроме\s+([edc])/i)?.[1]) || current?.first)) || '';
+    // New ×3 is a persistent auto-spend toggle. Only E plays one award.
+    const autoControl=[three?.title,three?.getAttribute('aria-label')].some(x=>/^Авто\s*[×x]3/i.test(x));
+    const keyboard=root.dataset.keyboard==='on';
+    const automatic=autoControl && three.getAttribute('aria-pressed')==='true';
+    const shortcut=keyboard && [three,button(root,'supply')].some(el=>
+      el?.getAttribute('aria-keyshortcuts')?.split(/\s+/).includes('E'));
+    const oneShot=!autoControl || (!automatic && shortcut && !$(root,'[data-settings]')?.open);
+    return {autoControl,automatic,keyboard,rank,first,used,threeRanks:!!progress || !!current?.seriesKnown || /по одному удару картами/i.test(text($(root,'[data-series-help]'))),ready:oneShot && !!rank && enabled(three) && (!current?.award || current.award===rank)};
   }
   function slotsFromDOM(root) {
     const gems=$$(root,'[data-gem]');
@@ -1870,13 +1941,16 @@
     return mark ? [rankList(mark),1.5] : ['',1];
   }
   const lifecycle=autoStart, records=journal;
-  for(const name of Object.keys(modes))preferences.getItem(configKey+'.'+name);
-  let running=false, mode='pace', cfg=defaults(mode), ui, fight=null;
+  for(const name of ['free',...Object.keys(modes)])preferences.getItem(configKey+'.'+name);
+  let running=false, mode='max', cfg=defaults(mode), ui, fight=null;
   let history=[], job=null, pending=null, releaseLock=null, epoch=0, lastClock=null, tickAt=0;
   let nextAction=0, laneDOM=0, lastUlt=0, cadence=1.25, lastShot=0, issued=0;
   let note='', lastMove='Ещё нет действий', fallback='', blockedUntil={}, committed={};
   let manualUntil=0, checkAt=0, pauseReason='', pauseSince=0, resumeAt=0, lostAt=0;
   let ultWait='', ultSince=0;
+  // The arena alone awards ×3. Remember confirmed singles only to choose the next rank.
+  const seriesRanks=new Set();
+  let lastSupplyNotice='', nextSupplyNotice=0;
   const waitFor=(key,ms)=>{ blockedUntil[key]=Math.max(blockedUntil[key]||0,clock()+ms); };
   function pauseFor(reason) {
     if (pauseReason!==reason) {
@@ -1949,7 +2023,7 @@
     const left=known?.start?(known.start-s.at)/1000:parseTime(root);
     if (left==null || left<=0 || left>300 || left>2 && s.time<preflightAt) return;
     const joined=known?.joined===true || !!positionSide(root);
-    if (!(joined || lifecycle?.armed()) || (mode==='free' && !cfg.weakOnly && cfg.quickCombo==='off')) return;
+    if (!(joined || lifecycle?.armed())) return;
     const recent=inventoryCheck?.key===key && inventoryCheck.until>clock()+left*1000+600000;
     const order=profileRanks().filter(r=>!recent || inventoryCheck.counts[r]==null);
     if (!order.length) return;
@@ -2072,6 +2146,7 @@
     const guarding=d.guarding==='true', home=pair || (single && side==='defend');
     const bar=team=>$(root,'[data-home="'+team+'"]');
     const hp=team=>int($(bar(team),'.cg-track')?.getAttribute('aria-valuenow'));
+    const max=team=>int($(bar(team),'.cg-track')?.getAttribute('aria-valuemax'));
     const a=live?.attackHP??hp('attack'), b=live?.hp??hp('defend');
     const attackScore=live?.attackScore??readCount(text($(root,'[data-score-a]')));
     const defendScore=live?.defendScore??readCount(text($(root,'[data-score-d]')));
@@ -2098,6 +2173,7 @@
     }
     const shieldMax=live?.shieldMax||trainingShieldMax;
     return {side,siege,home,guarding,ended,fault,attackHP:a,defendHP:b,
+      attackMax:live?.attackMaxHP??max('attack'),defendMax:live?.maxHP??max('defend'),
       shield,shieldMax,estimated:!live?.shieldMax,guardAt:Math.floor(shieldMax/10),strikeAt:Math.ceil(3*shieldMax/5),
       lead:lead==null?null:side==='defend'?-lead:lead};
   }
@@ -2128,7 +2204,12 @@
     const errorFlag=!!$(root,'[data-connection][data-error="true"]');
     const message=errorFlag?text($(root,'[data-connection-text]')):'';
     const caption=text($(root,'[data-ult-cost]'));
-    const verification=/проверить действие/i.test(text($(root,'[data-retry]'))) ||
+    const verifyButton=$(root,'[data-retry]');
+    // A normal in-flight write also sets the receipt caption. Wait for its result
+    // without treating it as a disconnect or restarting the pace calculation.
+    const sending=!!pending && !pending.outcome && !errorFlag && time-pending.time<4000 &&
+      verifyButton?.disabled && /проверить действие/i.test(text(verifyButton));
+    const verification=(!sending && /проверить действие/i.test(text(verifyButton))) ||
       /нужно подтверждение|проверить действие/i.test(readyText+' '+message);
     // The arena also sets data-error for 6.5 s after ultProblem(). During a
     // normal hit cooldown its "Отказ" caption can temporarily become "Откат".
@@ -2169,6 +2250,7 @@
     const inv=inventoryCheck && inventoryCheck.until>time && inventoryCheck.key===stockAccount(root)?inventoryCheck:null;
     const quickStock={}, cooling={};
     const series=seriesFromDOM(root,current);
+    if(series && !series.used && fight===ident)series.used=[...seriesRanks];
     const rankDelay=guarding && series ? 0 : current?.rankDelay || (quick?2000:0);
     for (const r of stockRanks) {
       if (quick) {
@@ -2179,9 +2261,6 @@
       cooling[r]=(!(guarding && series) && (blocked('rank-'+r) || current?.rankReady[r]>at)) ||
         !!$(root,'[data-rank-wait][data-rank-pick="'+r+'"]') ||
         new RegExp('^'+r+'\\s*·\\s*[\\d,.]+\\s*с','i').test(text($(root,'[data-supply]')));
-      const counts=[domStock[r],current?.counts[r]].filter(Number.isFinite);
-      if (quickStock[r]!=null) counts.push(quickStock[r]);
-      stock[r]=counts.length ? Math.min(...counts) : null;
       reported[r]=spent[r]=current?.spent[r] ?? null;
       if (quick && r==='b' && spent.b==null && current?.budgetB!=null) spent.b=current.budgetB;
       // A cooldown may be visible before the game's inventory refresh. Never
@@ -2193,10 +2272,16 @@
       if (!terminal && inv?.counts[r]!=null) {
         const delta=inv.base[r]!=null && spent[r]!=null ? spent[r]-inv.base[r] : 0;
         open[r]=Math.max(0,inv.counts[r]-Math.max(delta,inv.used[r]));
-        stock[r]=Math.min(stock[r]??Infinity,open[r]);
       }
-      if (hold?.cap===0) stock[r]=0;
-      else if (stock[r]!=null && hold?.cap!=null) stock[r]=Math.min(stock[r],hold.cap);
+      const server=current?.counts[r];
+      const confirmed=server!=null && !current.inventoryPending && current.measured[r]===current.at;
+      stock[r]=server ?? open[r] ?? quickStock[r] ?? domStock[r] ?? null;
+      // Release a local ceiling only after the server accounts for that spend.
+      if(hold && confirmed && !pending && (hold.floor!=null && reported[r]!=null && reported[r]>=hold.floor ||
+          hold.actions!=null && current.actionCount>=hold.actions && current.at>hold.at && !blocked('rank-'+r)))
+        hold.cap=null;
+      if(hold?.cap!=null && (stock[r]!=null || hold.cap===0))
+        stock[r]=Math.min(stock[r]??Infinity,hold.cap);
     }
     const slotsDOM=slotsFromDOM(root);
     const slotsAgree=quick ? slotsDOM!==null : slotsDOM==null || current?.slots==null || slotsDOM===current.slots;
@@ -2230,7 +2315,7 @@
       !!$(root,'[data-use-batch],.pw-reserve details button') && !!$(root,'[data-batch-quantity],.pw-reserve details input');
     const held=hands(root), hand=held.map(rankList);
     const exactHand=held.filter(exactSlot).map(rankList);
-    const s={time,at,ident,phase,safety,terminal,ready,badConnection,charge,slots,stock,spent,reported,open,mine,ownCount,
+    const s={time,at,ident,phase,safety,terminal,ready:ready&&!sending,sending,badConnection,charge,slots,stock,spent,reported,open,mine,ownCount,
       quick,quickStock,rankDelay,cooling,noHero,pvp,side:view?.side,view,guarding,guardSpend,castMs,lead:view?.lead,
       exactHand,handOnly:blocked('handOnly') || !!series && blocked('batch'),teamLeft,browsing,series,
       personalCooldown:d.actionReady==='false' && /^Откат\s/i.test(readyText),
@@ -2242,11 +2327,15 @@
       power:(guarding?current?.guardPower:current?.power)||defaultPower,
       maxBatch:current?.maxBatch??bounded($(root,'[data-batch-quantity]')?.max,1,3,3),interval:Math.max((current?.cooldown??1000)/1000,cadence)};
     if (current?.cardsAllowed===false || blocked('cards')) { s.batch=false;s.hand=[];s.exactHand=[];if(series)series.ready=false; }
-    if (running && !safety && (pvp?s.lead!=null:hp!=null) && (!history.length || time-history.at(-1).at>=800)) {
+    if(running && issued>=5 && lastShot)s.measuredInterval=s.interval;
+    if (running && !safety && (!history.length || time-history.at(-1).at>=800)) {
+      if (history.length && (time-history.at(-1).at>4000 ||
+        mine!=null && history.at(-1).mine!=null && mine<history.at(-1).mine))history=[];
       history.push({at:time,hp,mine,lead:s.lead});
       history=history.filter(item=>time-item.at<=20000);
     }
-    s.pace=paceFor(s,history,cfg.margin);
+    s.pace=paceFor(s,history.filter(v=>Number.isFinite(pvp?v.lead:v.hp)),cfg.margin);
+    s.personalNeed=mode==='pace'?personalGoal(s,history,cfg.minDps):0;
     return s;
   }
   const loadout = root => $(root,'dialog[data-loadout-dialog][open],dialog.sw-loadout-dialog[open],[data-loadout-dialog][open]');
@@ -2424,7 +2513,8 @@
       if (!actual?.ready || actual.rank!==move.rank || move.count!==3 ||
           !$(root,'[data-strike-size="3"][aria-pressed="true"]')) return false;
     }
-    if (move.count===1 && $(root,'[data-strike-size="3"][aria-pressed="true"]')) return false;
+    if (move.count===1 && $(root,'[data-strike-size="3"][aria-pressed="true"]') &&
+        !seriesFromDOM(root)?.autoControl) return false;
     if (move.exact && (move.count!==1 || !hands(root).some(b=>exactSlot(b) &&
         b.getAttribute('aria-pressed')==='true' && rankList(b)===move.rank) ||
         /^серия/i.test(text($(root,'[data-supply-power]'))) || visible($(root,'[data-clear-copy]')))) return false;
@@ -2436,6 +2526,7 @@
     const sel=$(root,'[data-supply-rank]'), qty=$(root,'[data-quantity]');
     if (sel && lowerRank(sel.value)!==move.rank || qty && +qty.value!==move.count) return false;
     if (shown) return +shown[1]===move.count && lowerRank(shown[2])===move.rank;
+    if (move.award) return false;
     if (!sel || !qty || !el?.hasAttribute('data-supply')) return false;
     return /^серия/i.test(text($(root,'[data-supply-power]'))) ||
       (move.count===1 && hands(root).some(b=>b.getAttribute('aria-pressed')==='true' && rankList(b)===move.rank));
@@ -2451,6 +2542,14 @@
           guardTarget(check)!==check.guarding ||
           (check.guarding && move.kind!=='beam' && (!s.guardSpend || prefs.spend!==true))) return;
     } else if (root.dataset.battleMode==='pvp' || root.dataset.guarding==='true') return;
+    recordAction(s,move);
+    if (move.award && s.series?.autoControl) {
+      const key=new KeyboardEvent('keydown',{code:'KeyE',key:'e',bubbles:true,cancelable:true,composed:true});
+      root.dispatchEvent(key);
+      if (!key.defaultPrevented && pending && !pending.outcome) pending.outcome='refused';
+    } else control.click();
+  }
+  function recordAction(s,move) {
     const now=clock(), previous={...committed}, priorUsed=inventoryCheck && {...inventoryCheck.used};
     for (const r of stockRanks) {
       const n=move.kind==='ultimate'?move.combo.split(r).length-1:move.rank===r?move.count:0;
@@ -2461,18 +2560,18 @@
         rememberStock();
       }
       const known=s.stock[r]??committed[r]?.cap;
-      committed[r]={floor:s.spent[r]==null ? committed[r]?.floor : s.spent[r]+n,
+      committed[r]={at:s.at,actions:s.current?.actionCount==null?null:s.current.actionCount+1,
+        floor:s.spent[r]==null ? committed[r]?.floor : s.spent[r]+n,
         cap:known==null ? null : Math.max(0,known-n)};
     }
     if (move.kind!=='beam') lifecycle?.checkpoint({until:now+(move.kind==='ultimate'?45000:15000),
       ult:move.kind==='ultimate',holds:committed});
-    pending={...move, time:now, previous,priorUsed, castMs:s.castMs, countBefore:s.ownCount, readyBefore:s.current?.ready,
+    pending={...move,banked:!!s.series?.rank,time:now,previous,priorUsed,castMs:s.castMs,countBefore:s.ownCount,readyBefore:s.current?.ready,
       chargeBefore:s.charge};
     nextAction=now+Math.max(300,s.current?.cooldown??1000);
     issued++;
     lastMove=(s.guarding?'Щит · ':'')+move.reason;
-    journal.intent(mode,move,s,pending.time,cfg,blockedUntil);
-    control.click();
+    records?.intent(mode,move,s,pending.time,cfg,blockedUntil);
   }
   function beam(root,s,reason) {
     const el=button(root,'beam');
@@ -2488,7 +2587,14 @@
           s.quick && slotsFromDOM(root)!==active.combo) return;
       return fire(root,s,move,button(root,'ultimate'));
     }
-    if (available(s,cfg,move.rank)<move.count) return beam(root,s,'Лимит карт');
+    if (move.award ? !canSpendSeries(s,cfg,move.rank) : available(s,cfg,move.rank)<move.count)
+      return beam(root,s,'Лимит карт');
+    if (move.award && s.series?.autoControl) {
+      const actual=seriesFromDOM(root,s.current);
+      if (actual?.autoControl && actual.ready && actual.rank===move.rank && move.count===3)
+        fire(root,s,move,$(root,'button[data-strike-size="3"]'));
+      return;
+    }
     if (move.award && !selectionOK(root,move)) {
       const three=$(root,'button[data-strike-size="3"]');
       if (enabled(three) && seriesFromDOM(root,s.current)?.rank===move.rank &&
@@ -2502,6 +2608,11 @@
     }
     const hit=button(root,'supply');
     if (!selectionOK(root,move) || !enabled(hit)) {
+      if (move.award && s.time>=nextSupplyNotice) {
+        records?.diagnostic(mode,'Серия ×3 '+move.rank.toUpperCase()+' · '+
+          (/считаем карты/i.test(text(hit))?'идёт подсчёт':!enabled(hit)?'удар недоступен':'не подтверждён состав'));
+        nextSupplyNotice=s.time+5000;
+      }
       if (move.award || !move.exact && s.exactHand.length && !enabled(hit) && selectionOK(root,move)) {
         waitFor('handOnly',1600);
         const alternate=decide({...s,handOnly:true},mode,cfg);
@@ -2534,6 +2645,10 @@
       return true;
     }
     if (casting || readyMoved || countMoved || p.outcome==='accepted') {
+      if (p.kind==='card' && s.series && (p.outcome==='accepted' || countMoved)) {
+        if(p.count===3)seriesRanks.clear();
+        else if(p.count===1 && !p.banked && !s.guarding)seriesRanks.add(p.rank);
+      }
       if (p.kind==='ultimate') {
         lastUlt=s.time;
         laneDOM=Math.max(laneDOM,p.time+p.castMs+(s.current?.lock??8000));
@@ -2570,6 +2685,7 @@
   }
   let starting=false, timer=0;
   function stop(reason='Остановлено вручную',suspend=false) {
+    if (running) releaseSeries(arena());
     if (suspend) lifecycle?.leave();
     else if (running || starting || lifecycle?.armed()) lifecycle?.cancel();
     pauseFor('');
@@ -2600,6 +2716,8 @@
     function begin() {
       if (token!==epoch) return;
       if (fight!==id) {
+        seriesRanks.clear();
+        lastSupplyNotice='';nextSupplyNotice=0;
         committed={};
         blockedUntil={};
         nextAction=0;
@@ -2625,6 +2743,7 @@
       fallback='';
       lastMove='Ещё нет действий';
       note='Проверяю арену';
+      syncSeries(current,fresh);
       render(s);
       schedule(0);
     }
@@ -2635,6 +2754,44 @@
         return new Promise(resolve=>{ releaseLock=resolve; begin(); });
       }).catch(()=>{ if (token===epoch) stop('Не удалось проверить другие вкладки',true); });
     } else begin();
+  }
+  function limitedSeries(opt){
+    return ranks.some(r=>opt.limit[r]!=null || opt.keep[r]>0);
+  }
+  function siteControls(s,opt){
+    return s.series?.autoControl && opt.batch && opt.siteSeries && !s.guarding &&
+      s.maxBatch>=3 && !limitedSeries(opt) && s.current?.cardsAllowed!==false;
+  }
+  let releaseRoot=null,awardSince=0,lastAward='';
+  function releaseSeries(root){
+    if(!root || !seriesFromDOM(root)?.automatic){releaseRoot=null;return;}
+    const one=$(root,'button[data-strike-size="1"]');
+    if(enabled(one))one.click();
+    releaseRoot=seriesFromDOM(root)?.automatic?root:null;
+  }
+  function syncSeries(root,s){
+    releaseRoot=null;
+    if(!s.series?.autoControl)return false;
+    const site=siteControls(s,cfg);
+    if(site===s.series.automatic)return false;
+    if(!s.sending && !anyModal() && !document.hidden){
+      const toggle=$(root,site?'button[data-strike-size="3"]':'button[data-strike-size="1"]');
+      if(enabled(toggle))toggle.click();
+      else if(site){
+        // A hidden or unavailable native toggle must not block other actions.
+        s.series.ready=false;
+        return false;
+      }
+    }
+    note=site?'Включаю авто ×3 сайта':'Выключаю авто ×3 сайта';
+    return true;
+  }
+  function observeSiteSeries(root,args){
+    if(!running || pending || activeID(root)!==fight || +args?.quantity!==3 ||
+       !seriesFromDOM(root)?.automatic || !ranks.includes(args.rank))return;
+    const s=read(root);
+    if(!siteControls(s,cfg))return;
+    recordAction(s,{kind:'card',award:true,rank:args.rank,count:3,reason:'Серия сайта ×3 '+args.rank.toUpperCase()});
   }
   function step(root,s) {
     if (s.terminal) return stop('Бой завершён');
@@ -2656,6 +2813,7 @@
       }
       return;
     }
+    if(syncSeries(root,s))return;
     if (s.time<manualUntil) return pauseFor('Ручное действие · скоро продолжу');
     if (lastGuard!==s.guarding) {
       lastGuard=s.guarding;
@@ -2668,7 +2826,8 @@
     if (s.time<resumeAt) return;
     if (!job && ((root.dataset.screen && root.dataset.screen!=='battle' && !s.browsing) || anyModal()))
       return pauseFor('Пауза · вернитесь на арену');
-    if (pauseReason) { history=[];pauseFor(''); }
+    if (pauseReason) { if(s.time-pauseSince>4000)history=[];pauseFor(''); }
+    if (s.sending) { note='Жду ответа арены';return; }
     trackUltWait(s.charge>=100 && effective(s,cfg).ult ? s.ultDelay : '');
     if (pending?.outcome==='refused' && waitForGame(root,s)) return;
     const guard=guardTarget(s.view);
@@ -2697,7 +2856,21 @@
       note='Жду готовности · '+(text($(root,'[data-ready]')) || 'откат').slice(0,48);
       return;
     }
+    if(s.series?.automatic && siteControls(s,cfg) && s.series.rank){
+      // Leave the site's 40 ms timer alone. A stalled award must not freeze the fight.
+      if(lastAward!==s.series.rank){lastAward=s.series.rank;awardSince=s.time;}
+      if(s.time-awardSince<350 && !s.cooling?.[lastAward] && s.stock[lastAward]!==0){
+        note='Серия сайта ×3 '+lastAward.toUpperCase();return;
+      }
+    }else lastAward='';
     const move=decide(s,mode,cfg);
+    if(s.quick && s.charge>=100 && s.canUlt && !s.guarding && cfg.quickCombo!=='off'){
+      const why=ultShortage(s,effective(s,cfg));
+      if(why && why!==lastSupplyNotice && s.time>=nextSupplyNotice){
+        records?.diagnostic(mode,'Ульта · '+why);
+        lastSupplyNotice=why;nextSupplyNotice=s.time+5000;
+      }else if(!why)lastSupplyNotice='';
+    }
     // Keep a short opening for an affordable, fully charged ultimate when the
     // competing path is just about to unlock. Never wait on an uncertain clock.
     if (s.teamLeft>0 && s.teamLeft<=480 && s.charge>=100 && s.canUlt && !s.badConnection &&
@@ -2728,6 +2901,7 @@
       if (!ui) mount();
       else placePanel(root,ui.host);
       const s=read(root);
+      if(!running && releaseRoot)releaseSeries(releaseRoot);
       prepareStock(root,s);
       journal.fromDOM(s);
       autoStart.tick(root,s);
@@ -2754,6 +2928,7 @@
   document.addEventListener('visibilitychange',()=>{
     if (document.hidden) {
       if (running) {
+        releaseSeries(arena());
         pauseFor('Пауза · вкладка скрыта');
         history=[];
         if (job) cancelJob('Колода закрыта при смене вкладки',3500);
@@ -2777,7 +2952,10 @@
     if (event.key==='Escape' && (running || starting || lifecycle?.armed())) return stop();
     if (!event.isTrusted || event.ctrlKey || event.altKey || event.metaKey || event.target===ui?.host ||
         event.target.closest?.('input,textarea,select,[contenteditable]')) return;
-    if (/^(Key[QWASD]|Digit[123])$/.test(event.code)) manualPause();
+    if (/^(Key[QWEASD]|Digit[123])$/.test(event.code)) {
+      if(event.code==='KeyE')seriesRanks.clear();
+      manualPause();
+    }
   },true);
   document.addEventListener('pointerdown',event=>{
     if (!event.isTrusted || !arena()?.contains(event.target)) return;
@@ -2790,7 +2968,7 @@
     if (el.textContent!==value) el.textContent=value;
   }
   function updateOptions() {
-    $(ui,'[data-mode-note]').hidden=mode!=='pace' || !prefs.notice;
+    $(ui,'[data-mode-note]').hidden=mode!=='max' || !prefs.notice;
     for (const el of $$(ui,'[data-mode]')) el.setAttribute('aria-pressed',String(el.dataset.mode===mode));
     for (const row of $$(ui,'[data-for]')) row.hidden=!row.dataset.for.split(' ').includes(mode);
     for (const el of $$(ui,'[data-opt]')) {
@@ -2810,16 +2988,18 @@
     setText('[data-opt=quickCombo] option[value=bbb]','B × 3');
     $(ui,'[data-opt=refill]').disabled=!cfg.ult;
     $(ui,'[data-opt=combo]').disabled=!cfg.ult;
-    const paid=mode!=='free' || cfg.weakOnly;
-    const info=mode==='free' ? (cfg.weakOnly?'SSS и одиночные карты по слабости.':'Бесплатный луч SSS.') :
-      mode==='pace' ? 'При отставании повышает ранг и расход. При опережении бьёт SSS.' :
+    const native=seriesFromDOM(arena())?.autoControl;
+    $(ui,'[data-site-series]').hidden=!native || !cfg.batch;
+    const info=
+      native && cfg.batch && cfg.siteSeries && !limitedSeries(cfg)?'Сайт сам расходует ×3 в атаке. Серия может опередить ульту.':
+      mode==='pace' ? (cfg.minDps?'При отставании клуба или от личной цели добавляет карты.':'При отставании повышает ранг и расход. При опережении бьёт SSS.') :
       !cfg.batch?'До 1 карты за удар.':$(arena(),'[data-strike-size="3"]')?
       (cfg.quickCombo==='off'?'Сначала любая доступная ×3.':'Сначала готовая ульта, затем любая ×3.')+
-      ' Для новой серии чередую ранги.':'Сильнейший удар, до 3 карт за раз.';
+      ' Для новой серии стараюсь собрать C, D и E.':'Сильнейший удар, до 3 карт за раз.';
     const ult=quick ? (cfg.quickCombo==='off'?' Ульта отключена.':
       ' Для ульты игра выберет 3 случайные свободные карты '+cfg.quickCombo[0].toUpperCase()+'.') :
       cfg.ult ? (cfg.combo==='cde'?' Ульта тратит по 1 C, D и E.':' Ульта тратит 3 C.') :
-      paid?' Ульта выключена.':' Расход карт отключён.';
+      ' Ульта выключена.';
     setText('[data-hint]',info+ult);
   }
   function saveOptions() {
@@ -2833,9 +3013,10 @@
     }
     for (const el of $$(ui,'[data-opt]')) {
       const key=el.dataset.opt;
-      cfg[key]=el.type==='checkbox'?el.checked:key==='margin'?bounded(el.value,0,90,15):el.value;
+      cfg[key]=el.type==='checkbox'?el.checked:key==='siteSeries'?el.value==='true':key==='margin'?bounded(el.value,0,90,15):
+        key==='minDps'?bounded(el.value,0,99999,0):el.value;
     }
-    if (mode==='free' || cfg.combo!=='ccc') cfg.combo='cde';
+    if (cfg.combo!=='ccc') cfg.combo='cde';
     for (const el of $$(ui,'[data-rank]')) {
       cfg[el.dataset.field][el.dataset.rank]=int(el.value)??(el.dataset.field==='limit'?null:0);
     }
@@ -2847,12 +3028,26 @@
   function showRates(s){
     const projection=estimateDamage(s,mode,cfg);
     $(ui,'[data-estimate]').hidden=!projection;
+    $(ui,'[data-personal-goal]').hidden=mode!=='pace';
+    $(ui,'[data-personal-hint]').hidden=mode!=='pace'||s.terminal;
+    if(s.guarding)setText('[data-personal-hint]','Цель действует только в атаке.');
     if(projection){
       const {lo,hi,unknown}=projection;
+      const warn=cfg.minDps>Math.round(hi);
+      const recent=history.at(-1),firstHit=history[0];
+      const actual=running && recent && recent.at-firstHit.at>=2000 &&
+        recent.mine!=null && firstHit.mine!=null && recent.mine>=firstHit.mine ?
+        (recent.mine-firstHit.mine)*1000/(recent.at-firstHit.at):null;
+      setText('[data-personal-hint]','Ориентир '+fmt(lo)+'–'+fmt(hi)+' урона/с. '+
+        (!cfg.minDps?'0 — только по темпу клуба.':warn?'Цель выше прогноза. Лимиты сохраняются.':
+          actual==null?'Среднее за 20 с. Лимиты сохраняются.':
+          'За '+fmt((recent.at-firstHit.at)/1000)+' с · '+fmt(actual)+' из '+fmt(cfg.minDps)+' урона/с.'));
       const range=k=>Math.round(lo*k)===Math.round(hi*k)?fmt(hi*k):fmt(lo*k)+'–'+fmt(hi*k);
       setText('[data-dps]',range(1));
       setText('[data-dpm]',range(60));
-      setText('[data-basis]',(mode==='pace' && hi>lo?'От SSS до игры картами':'По тренировке за 10 минут')+
+      setText('[data-basis]',(mode==='pace' && hi>lo?'От SSS до игры картами · ':'')+
+        (projection.field?'оценка по PvE и тренировке':'оценка по тренировке')+
+        (s.measuredInterval?' · с учётом темпа':'')+
         (unknown?' · запас карт не подтверждён':''));
     }
     // Use deltas from the personal counter. Never include prior damage on reload.
@@ -2896,7 +3091,8 @@
       setText('[data-thresholds]',smartDefense?'Щит ≤ '+fmt(guardAt)+' (10%) · Удар ≥ '+fmt(strikeAt)+' (60%)':'');
       const pair=s.view.siege==='pair';
       setText('[data-balance]',s.lead==null?'':(s.lead===0?'Равенство в пользу защиты':
-        (s.lead>0?'Впереди на ':'Отстаём на ')+fmt(Math.abs(s.lead))+(pair?' HP':' урона')));
+        (s.lead>0?'Впереди на ':'Отстаём на ')+fmt(Math.abs(s.lead))+(pair?' HP':''))+
+        (pair && s.view.attackMax && s.view.defendMax?' · Макс. HP атаки / защиты '+fmt(s.view.attackMax)+' / '+fmt(s.view.defendMax):''));
     }
     if (displayedQuick!==s.quick) updateWarning(s.quick);
     const active=effective(s,cfg);
@@ -2917,7 +3113,8 @@
       });
     }
     const pace=s.pace;
-    setText('[data-rate]',s.pvp?(pace?'Изменение отрыва за секунду · '+fmt(pace.team):'Жду счёта PvP'):
+    setText('[data-rate]',s.pvp?(pace?'Изменение отрыва за секунду · '+fmt(pace.team)+
+      (pace.netTarget>0?' · Клубу нужно сокращать отставание на '+fmt(pace.netTarget)+' ед/с':''):'Жду счёта PvP'):
       pace?'Клуб '+fmt(pace.team)+' / нужно '+fmt(pace.goal)+' ед/с':'Жду здоровья и таймера');
     if (s.guarding) setText('[data-hint]',s.guardSpend?'На щит действуют выбранный режим, лимиты и ранг ульты.':
       s.noHero?'Бесплатный щит недоступен без героя SSS. Карты и ульта отключены.':'Только бесплатный щит SSS. Карты и ульта отключены.');
@@ -2931,13 +3128,17 @@
     }
     const missing=(s.quick?stockRanks:ranks).some(r=>cfg.limit[r]!=null && s.spent[r]==null);
     if (!Object.keys(blockedUntil).some(blocked)) fallback='';
-    const why=missing?'Без счётчика расхода ранги с лимитом закрыты.':
-      s.noHero && mode==='free' && !active.ult && !cfg.weakOnly?'Для бесплатного луча выберите SSS.':
+    const shortage=active.ult && s.quick && s.charge>=85?ultShortage(s,active):'';
+    const why=shortage || (missing?'Без счётчика расхода ранги с лимитом закрыты.':
       active.ult && !active.refill && active.combo!==s.slots?'Подготовьте '+active.combo.toUpperCase()+' в «Колоде».':
       active.ult && s.quick && s.cooling[active.combo[0]]?'Жду отката ранга '+active.combo[0].toUpperCase()+'.':
       active.ult && s.charge>=85 && !canAffordUlt(s,active)?'На '+active.combo.toUpperCase()+' не хватает доступных карт.':
-      active.ult && !s.laneFree?'Линия ульты занята. Обычные удары продолжаются.':'';
-    setText('[data-fallback]',fallback||why);
+      active.ult && !s.laneFree?'Линия ульты занята. Обычные удары продолжаются.':'');
+    const seriesHint=s.series?.autoControl && cfg.batch && cfg.siteSeries && limitedSeries(cfg)?
+      'Лимит или резерв C, D, E · серии под контролем Астры.' :
+      s.series?.autoControl && !s.series.keyboard && cfg.batch && !siteControls(s,cfg) ?
+      'Для серий ×3 включите горячие клавиши арены. Одиночные удары и ульты доступны.' : '';
+    setText('[data-fallback]',[fallback||why,seriesHint].filter(Boolean).join(' · '));
   }
   function placePanel(root,host) {
     // The visible receipt follows the entire hand, SSS and ultimate strip.
@@ -3017,6 +3218,7 @@
       option{background:#262138;color:#f5edf9}
       input[type=number]{width:100%;padding:4px;text-align:center}
       .margin input{max-width:70px}
+      [data-personal-hint]{color:var(--muted);line-height:1.35}
       input[type=checkbox]{appearance:none;display:grid;place-items:center;width:16px;height:16px;flex:none;border:1px solid #a591a6;
         border-radius:4px;background:#171326aa;cursor:pointer}
       input[type=checkbox]:checked{background:linear-gradient(#ffe0aa,#efa37f);border-color:#ffdfaa}
@@ -3121,7 +3323,6 @@
       '<path fill="#472035" d="M16 1l3.1 11.9L30 16l-10.9 3.1L16 31l-3.1-11.9L2 16l10.9-3.1Z"/>'+
       '<path fill="#ffe1a9" d="M16 10l2.5 6-2.5 6-2.5-6Z"/></svg>';
     const modeIcons={
-      free:icon('M20 3C12 7 3 3 4 14a6 6 0 0 0 7 5C21 17 20 7 20 3ZM3 21l12-12'),
       pace:icon('M2 13h5l3-9 4 16 3-10 2 3h3'),
       max:icon('M4 3h4l11 13-3 3L4 7ZM14 20l6-6m-2 4 3 3M20 3h-4l-2.5 3M20 3v4l-3.5 3.5M9 14l-4 3 2 2 4-3M4 14l6 6m-4-2-3 3')
     };
@@ -3135,8 +3336,8 @@
       Object.entries(modes).map(([id,name])=>'<button type="button" data-mode="'+id+'">'+modeIcons[id]+name+'</button>').join('')+'</nav>'+
       '<div class="actions"><button type="button" data-toggle>Старт</button>'+
       '<button type="button" data-fold aria-expanded="true" aria-controls="orders" aria-label="Свернуть"></button></div></header>'+
-      '<div data-mode-note hidden role="status"><span>Включён «Смешанный». При отставании клуба расходуются карты.</span>'+
-      '<button type="button" data-economy>Вернуть экономию</button><button type="button" data-accept>Понятно</button></div>'+
+      '<div data-mode-note hidden role="status"><span>Включён «Максимум» с ультой BBB. Лимиты и резервы сброшены. Автостарт сохранён.</span>'+
+      '<button type="button" data-accept>Понятно</button></div>'+
       '<main id="orders"><fieldset><div class="body"><div class="tactics">'+
       '<div data-pvp class="checks" hidden><b data-side></b><small data-balance></small>'+
       '<div data-defense hidden><label class="line"><span class="label">Защита</span>'+
@@ -3146,13 +3347,15 @@
       '<label class="line" data-modern hidden><span class="label">'+crystal+'Ульта</span><select data-opt="quickCombo" aria-label="Ранг ульты">'+
       '<option value="off">Выключена</option><option value="eee">E × 3</option><option value="ddd">D × 3</option>'+
       '<option value="ccc">C × 3</option><option value="bbb">B × 3</option></select></label>'+
-      '<div class="line" data-legacy><label><input type="checkbox" data-opt="ult">Ульта <span data-for="free">CDE</span></label>'+
+      '<div class="line" data-legacy><label><input type="checkbox" data-opt="ult">Ульта</label>'+
       '<select data-opt="combo" data-for="max pace" aria-label="Состав ульты"><option value="cde">CDE · поддержка</option><option value="ccc">CCC · урон</option></select></div>'+
       '<div class="checks"><label data-legacy><input type="checkbox" data-opt="refill">Подбирать и заменять слоты ульты</label>'+
-      '<label data-for="free"><input type="checkbox" data-opt="weakOnly">Одна карта по активной слабости</label>'+
       '<label data-for="pace max"><input type="checkbox" data-opt="batch">Серии до трёх карт</label>'+
+      '<label data-site-series hidden>Серии ×3 <select data-opt="siteSeries"><option value="true">Авто сайта</option><option value="false">Автобой Астры</option></select></label>'+
       '<label data-for="max"><input type="checkbox" data-opt="weakFirst">Сначала ранг со слабостью</label></div>'+
       '<label class="line margin" data-for="pace">Запас времени, сек.<input type="number" data-opt="margin" min="0" max="90" required></label>'+
+      '<label class="line margin" data-personal-goal hidden>Мин. урон в секунду<input type="number" data-opt="minDps" min="0" max="99999" step="1" placeholder="0" inputmode="numeric"></label>'+
+      '<small data-personal-hint hidden></small>'+
       '<div data-plan></div><p data-hint></p></div>'+
       '<div class="readout"><div class="stats"><div class="stat"><small>Мой урон</small><b data-my-damage>—</b></div>'+
       '<div class="stat"><small>Действия</small><b data-my-actions>—</b></div>'+
@@ -3171,7 +3374,7 @@
           '" data-rank="'+r+'" data-field="'+f+'" min="0" placeholder="'+(f==='limit'?'∞':'0')+'">').join('')).join('')+
       '</div><aside><small>Лимит действует весь бой, включая ульты и ручные удары. Пустое поле снимает лимит, 0 запрещает ранг. В поле «Оставить» укажите неприкосновенный запас.</small>'+
       '<button type="button" data-check-stock>Сверить открытые C, D, E</button>'+
-        '<small data-verified>За 5 минут до боя Астра сверит запас для игры картами. Для BBB проверяется и ранг B. Учитывается меньший остаток.</small></aside></div></details></fieldset></main>'+
+        '<small data-verified>За 5 минут до боя Астра сверит запас для игры картами. Для BBB проверяется и ранг B. Приоритет у данных боя.</small></aside></div></details></fieldset></main>'+
       '<footer><div data-status role="status"></div></footer></section>';
     placePanel(arena(),host);
     services.attach(ui);
@@ -3222,12 +3425,12 @@
     const limits=$(ui,'details');
     limits.open=!!prefs.limitsOpen;
     limits.ontoggle=()=>{if(!!prefs.limitsOpen!==limits.open)remember({limitsOpen:limits.open});};
-    $(ui,'[data-economy]').onclick=()=>$(ui,'[data-mode=free]').click();
     $(ui,'[data-accept]').onclick=()=>{remember({notice:false,explicit:true});$(ui,'[data-mode-note]').hidden=true;};
     for (const b of $$(ui,'[data-mode]')) b.onclick=()=>{
       if (starting || checking || mode===b.dataset.mode || !saveOptions()) return;
       if (job) closeOurDeck();
       mode=b.dataset.mode;
+      history=[];
       remember({mode,explicit:true,notice:false});
       cfg=loadOptions(mode);
       lifecycle?.changed();
