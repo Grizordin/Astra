@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AnimeSSS — Астра · Автобой PvE
 // @namespace    https://animesss.tv/
-// @version      1.11.1
+// @version      1.11.2
 // @description  Автобой PvE и PvP. В командном бою передаёт роль и темп через Cloudflare. При первом входе на каждой версии отправляет в Discord ник, клуб, сайт, версию, IP, страну и User-Agent. Журнал и счёт PvP уходят в Cloudflare после боя.
 // @homepageURL  https://github.com/Grizordin/Astra
 // @supportURL   https://github.com/Grizordin/Astra/issues
@@ -1739,9 +1739,9 @@
     const club=Array.from(document.querySelectorAll('a[href*="/clubs/"]')).find(a=>a.textContent.trim()==='Мой клуб');
     return {nick:nick.trim(),clubId:club?.pathname?.match(/^\/clubs\/(\d+)/)?.[1]};
   }
-  const journal=practice?null:astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.11.1',battle:inBattle,identity:player});
+  const journal=practice?null:astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.11.2',battle:inBattle,identity:player});
   const preferences=astraPreferences(), autoStart=practice?null:astraAutoStart(), travel=practice?null:astraTravel(player,inBattle), team=practice?null:astraTeam();
-  const services=practice?null:astraServices({version:'1.11.1',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
+  const services=practice?null:astraServices({version:'1.11.2',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
   if(!inBattle)return;
   const site=typeof unsafeWindow!=='undefined'?unsafeWindow:window;
   const ranks = ['e', 'd', 'c'];
@@ -2348,7 +2348,9 @@
     const missing=guide.toLowerCase().match(/\b[edc]\b/g)||[];
     const shown=progress && new Set(missing).size===3-Number(progress[1])
       ? ranks.filter(r=>!missing.includes(r)) : null;
-    const used=shown ?? (current?.seriesKnown?[current.first,current.second].filter(Boolean):null);
+    const collected=progress?Number(progress[1]):null;
+    const liveRanks=current?.seriesKnown?[...new Set([current.first,current.second].filter(Boolean))]:null;
+    const used=shown ?? (collected===0?[]:liveRanks && (collected==null || liveRanks.length===collected)?liveRanks:null);
     const first=used?.[0] || (!used && (lowerRank(guide.match(/кроме\s+([edc])/i)?.[1]) || current?.first)) || '';
     // New ×3 is a persistent auto-spend toggle. Only E plays one award.
     const autoControl=[three?.title,three?.getAttribute('aria-label')].some(x=>/^Авто\s*[×x]3/i.test(x));
@@ -2357,7 +2359,7 @@
     const shortcut=keyboard && [three,button(root,'supply')].some(el=>
       el?.getAttribute('aria-keyshortcuts')?.split(/\s+/).includes('E'));
     const oneShot=!autoControl || (!automatic && shortcut && !$(root,'[data-settings]')?.open);
-    return {autoControl,automatic,keyboard,rank,first,used,threeRanks:!!progress || !!current?.seriesKnown || /по одному удару картами/i.test(text($(root,'[data-series-help]'))),ready:oneShot && !!rank && enabled(three) && (!current?.award || current.award===rank)};
+    return {autoControl,automatic,keyboard,rank,first,used,collected,threeRanks:!!progress || !!current?.seriesKnown || /по одному удару картами/i.test(text($(root,'[data-series-help]'))),ready:oneShot && !!rank && enabled(three) && (!current?.award || current.award===rank)};
   }
   function slotsFromDOM(root) {
     const gems=$$(root,'[data-gem]');
@@ -2740,7 +2742,19 @@
     const inv=inventoryCheck && inventoryCheck.until>time && inventoryCheck.key===stockAccount(root)?inventoryCheck:null;
     const quickStock={}, cooling={}, rankWait={};
     const series=seriesFromDOM(root,current);
-    if(series && !series.used && fight===ident)series.used=[...seriesRanks];
+    if(series && fight===ident){
+      // Native auto ×3 can finish without an Astra request (notably on the range).
+      // A banked award and the next 0/3 both invalidate all ranks from the last cycle.
+      if(series.rank || series.collected===0)seriesRanks.clear();
+      else if(series.used?.length){
+        seriesRanks.clear();
+        for(const r of series.used)seriesRanks.add(r);
+      }
+      if(!series.used){
+        series.used=[...seriesRanks];
+        if(series.collected!=null)series.first=series.used[0]||'';
+      }
+    }
     const rankDelay=guarding && series ? 0 : current?.rankDelay || (quick?2000:0);
     for (const r of stockRanks) {
       if (quick) {
@@ -3197,7 +3211,7 @@
     }
     if (casting || readyMoved || countMoved || p.outcome==='accepted') {
       if (p.kind==='card' && s.series && (p.outcome==='accepted' || countMoved)) {
-        if(p.count===3)seriesRanks.clear();
+        if(p.count===3 || s.series.rank || s.series.collected===0)seriesRanks.clear();
         else if(p.count===1 && !p.banked)seriesRanks.add(p.rank);
       }
       if (p.kind==='ultimate') {
@@ -3422,6 +3436,24 @@
       return;
     }
     if(!wardRoom(s)){note='Щит заполнен';lastAward='';return;}
+    // Auto hides missing ranks. On a mid-cycle start, read the full guide once
+    // via the site's non-spending ×1 toggle and restore auto before the hit.
+    if(s.series?.automatic && !s.series.rank && s.series.collected>0 &&
+       s.series.used?.length!==s.series.collected && !anyModal() && root.dataset.screen==='battle'){
+      const one=$(root,'button[data-strike-size="1"]'),three=$(root,'button[data-strike-size="3"]');
+      if(enabled(one) && enabled(three)){
+        one.click();
+        const full=seriesFromDOM(root,s.current);
+        if(full?.used && full.collected===s.series.collected){
+          seriesRanks.clear();
+          for(const r of full.used)seriesRanks.add(r);
+          s.series.used=full.used;
+          s.series.first=full.first;
+        }
+        if(!full?.automatic && enabled(three))three.click();
+        if(!seriesFromDOM(root)?.automatic)return;
+      }
+    }
     if(s.seriesVisible && s.series?.automatic && siteControls(s,cfg) && s.series.rank && s.inReach!==false){
       const r=s.series.rank;
       const eligible=!s.cooling?.[r] && !s.handOnly && canSpendSeries(s,cfg,r);
