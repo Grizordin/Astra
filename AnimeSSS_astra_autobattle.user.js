@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AnimeSSS — Астра · Автобой PvE
 // @namespace    https://animesss.tv/
-// @version      1.11.2
+// @version      1.11.3
 // @description  Автобой PvE и PvP. В командном бою передаёт роль и темп через Cloudflare. При первом входе на каждой версии отправляет в Discord ник, клуб, сайт, версию, IP, страну и User-Agent. Журнал и счёт PvP уходят в Cloudflare после боя.
 // @homepageURL  https://github.com/Grizordin/Astra
 // @supportURL   https://github.com/Grizordin/Astra/issues
@@ -1534,8 +1534,10 @@
       busy=true;
       try{
         const now=Date.now()+skew;
-        if(now%day<preflight || now%day>=start+600000)return;
         const name=identity().nick;
+        if(!name)return;
+        if(!inArena)enableAutoOnce('astra:panel:1:'+name);
+        if(now%day<preflight || now%day>=start+600000)return;
         const allowed=()=>name && identity().nick===name && GM_getValue('astra:panel:1:'+name)?.auto;
         if(!allowed())return;
         const k=key(name,now), old=GM_getValue(k+':lock');
@@ -1739,9 +1741,9 @@
     const club=Array.from(document.querySelectorAll('a[href*="/clubs/"]')).find(a=>a.textContent.trim()==='Мой клуб');
     return {nick:nick.trim(),clubId:club?.pathname?.match(/^\/clubs\/(\d+)/)?.[1]};
   }
-  const journal=practice?null:astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.11.2',battle:inBattle,identity:player});
+  const journal=practice?null:astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.11.3',battle:inBattle,identity:player});
   const preferences=astraPreferences(), autoStart=practice?null:astraAutoStart(), travel=practice?null:astraTravel(player,inBattle), team=practice?null:astraTeam();
-  const services=practice?null:astraServices({version:'1.11.2',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
+  const services=practice?null:astraServices({version:'1.11.3',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
   if(!inBattle)return;
   const site=typeof unsafeWindow!=='undefined'?unsafeWindow:window;
   const ranks = ['e', 'd', 'c'];
@@ -1780,10 +1782,21 @@
     prefs={...readPrefs(),...changes};
     try { GM_setValue(panelKey,prefs); } catch { /* tab only without a userscript manager */ }
   }
+  // Also called by travel on non-arena pages, before the combat engine initializes.
+  function enableAutoOnce(key){
+    const old=GM_getValue(key,null);
+    if(old?.autoPreset===1)return old;
+    const next={...old,auto:true,autoPreset:1};
+    GM_setValue(key,next);
+    return next;
+  }
   function initPrefs(root){
     const account=accountName() || (typeof player==='function' && player().nick) || root.dataset.userId || '';
     panelKey='astra:panel:'+settingsRevision+':'+account;
     prefs=readPrefs();
+    if(account && prefs.autoPreset!==1){
+      try{prefs=enableAutoOnce(panelKey);}catch{/* No persistent storage: keep manual controls. */}
+    }
     if(prefs.damagePreset!==1){
       // Reset both profiles once per account, independently of the current battle.
       for(const name of Object.keys(modes))storeMode(name,defaults(name));
@@ -2037,11 +2050,14 @@
     const observed=s.measuredInterval||0;
     const freeCount=600/Math.max(cooldown+20/580,observed);
     const freeDamage=freeCount*freeHit;
-    const budget={}, estimated=r=>s.stock[r]==null || opt.limit[r]!=null && s.spent[r]==null;
+    const perHit={},budget={}, estimated=r=>s.stock[r]==null || opt.limit[r]!=null && s.spent[r]==null;
     for(const r of stockRanks){
       const stock=s.stock[r]==null?Infinity:Math.max(0,s.stock[r]-opt.keep[r]);
       const limit=opt.limit[r]==null?Infinity:Math.max(0,opt.limit[r]-(s.spent[r]??0));
-      budget[r]=Math.min(stock,limit);
+      // Training returns the copies immediately. A reserve constrains one hit,
+      // but only the player's limit reduces the ten-minute training budget.
+      perHit[r]=Math.min(stock,limit);
+      budget[r]=s.practice && stock>0?limit:perHit[r];
     }
     const active=opt.ult&&(opt.refill||opt.combo===s.slots);
     const weak=s.current?.weak;
@@ -2058,13 +2074,18 @@
     const baseUlt={b:13392,c:9936,d:8208,e:7344};
     const cast=(s.castMs??2400)/1000;
     const seriesEnabled=opt.batch && !(s.series?.autoControl && !s.series.keyboard && !siteControls(s,opt));
-    const overhead=usable && seriesEnabled?(s.pvp && s.series?.threeRanks?15.8/553:13.8/555):20/580;
+    // The range replaces the 0/3 guide with the award label while ×3 is banked.
+    const threeRanks=s.series && (s.practice || s.series.threeRanks);
+    const overhead=usable && seriesEnabled?(s.pvp && threeRanks?15.8/553:13.8/555):20/580;
     const interval=Math.max(cooldown+overhead,observed);
     const chargeSeconds=Math.ceil((live?.cost||100)/(usable?12:8))*interval;
     const ultPeriod=Math.max((live?.ultCooldown??45000)/1000,chargeSeconds)+cast;
     let casts=combos && (usable||freeHit) ? Math.max(0,1+Math.floor((600-chargeSeconds-cast)/ultPeriod)) : 0;
     if(casts){
-      for(const key of new Set(opt.combo))casts=Math.min(casts,Math.floor(budget[key]/(opt.combo.split(key).length-1)));
+      for(const key of new Set(opt.combo)){
+        const quantity=opt.combo.split(key).length-1;
+        casts=perHit[key]<quantity?0:Math.min(casts,Math.floor(budget[key]/quantity));
+      }
       for(const key of opt.combo)budget[key]-=casts;
     }
     const turns=Math.max(0,(600-casts*cast)/interval-casts);
@@ -2073,12 +2094,12 @@
     let left=turns;
     const rankSlots=Math.min(turns,600000/(s.rankDelay||1));
     if(usable){
-      const triples=seriesEnabled && s.maxBatch>=3 && !s.handOnly;
+      const triples=seriesEnabled && s.maxBatch>=3 && !s.handOnly && (!s.practice || ranks.every(k=>perHit[k]>=3));
       // The PvE arena awarded fewer triples than the shadow trial. Use confirmed
       // card hits in max mode from battle 60, without extrapolating to PvP.
       const field=triples && s.series && !s.pvp;
       // Three-rank PvP proxy: Dec 22 shadow trial, 540 card actions + 13 BBB.
-      const modern=triples && s.series?.threeRanks;
+      const modern=triples && threeRanks;
       const single=field?{c:336,d:340,e:277}:modern?{c:162,d:126,e:126}:triples?{c:161,d:136,e:80}:{c:22,d:24,e:12};
       const triple=field?{c:46,d:34,e:34}:modern?{c:42,d:47,e:37}:{c:52,d:57,e:56};
       // A blocked award eventually stops the chain. Allow only the part that
@@ -2839,7 +2860,7 @@
     }
     const held=hands(root), hand=held.map(rankList);
     const exactHand=held.filter(exactSlot).map(rankList);
-    const s={coreRate,parryNow,shownWard,time,at,ident,phase,safety,terminal,ready:ready&&!sending,sending,badConnection,charge,slots,stock,spent,reported,open,mine,ownCount,
+    const s={practice,coreRate,parryNow,shownWard,time,at,ident,phase,safety,terminal,ready:ready&&!sending,sending,badConnection,charge,slots,stock,spent,reported,open,mine,ownCount,
       inReach:pvp && !guarding && view.siege==='pair' && d.front==='city' ? fieldRange?.() : undefined,
       ultRejected:alertVisible,
       quick,quickStock,rankDelay,cooling,rankWait,noHero,pvp,side:view?.side,view,guarding,guardSpend,castMs,lead:view?.lead,
@@ -3661,8 +3682,31 @@
     return true;
   }
   let sampleFight='', samples=[];
+  // Native triples advance the range's own counter without an Astra request.
+  // Median spacing excludes occasional long casts, already priced in the model.
+  let rangeTick=null;
+  function rangeInterval(s){
+    if(!running || s.safety || s.guarding || s.terminal || s.ownCount==null){
+      rangeTick=null;return 0;
+    }
+    const prev=rangeTick;
+    if(!prev || s.ownCount<prev.count || s.time-prev.at>5000 || s.time<prev.at){
+      rangeTick={at:s.time,count:s.ownCount,gaps:[]};return 0;
+    }
+    if(s.ownCount>prev.count){
+      const gap=(s.time-prev.at)/1000;
+      if(prev.count>0 && s.ownCount===prev.count+1 && gap>=0.5){
+        prev.gaps.push(gap);
+        if(prev.gaps.length>25)prev.gaps.shift();
+      }
+      prev.at=s.time;prev.count=s.ownCount;
+    }
+    const gaps=prev.gaps;
+    return gaps.length<5?0:[...gaps].sort((a,b)=>a-b)[Math.floor(gaps.length/2)];
+  }
   function showRates(s){
-    const projection=estimateDamage(s,mode,cfg);
+    const forecast=s.practice?{...s,measuredInterval:rangeInterval(s)}:s;
+    const projection=estimateDamage(forecast,mode,cfg);
     $(ui,'[data-estimate]').hidden=!projection;
     $(ui,'[data-personal-goal]').hidden=mode!=='pace';
     $(ui,'[data-personal-hint]').hidden=mode!=='pace'||s.terminal;
@@ -3682,8 +3726,8 @@
       setText('[data-dps]',range(1));
       setText('[data-dpm]',range(60));
       setText('[data-basis]',(mode==='pace' && hi>lo?'От SSS до игры картами · ':'')+
-        (projection.field?'оценка по PvE и тренировке':'оценка по тренировке')+
-        (s.measuredInterval?' · с учётом темпа':'')+
+        (s.practice?'среднее за 10 мин · учебные карты возвращаются':projection.field?'оценка по PvE и тренировке':'оценка по тренировке')+
+        (forecast.measuredInterval?' · с учётом темпа':'')+
         (s.current?.rush?' · текущий натиск':'')+
         (s.coreRate!=null?' · до щита, по открытому HP ≈ '+range(s.coreRate/100)+'/с':'')+
         (unknown?' · запас карт не подтверждён':''));
@@ -3984,7 +4028,7 @@
       '<div class="actions"><button type="button" data-toggle>Старт</button>'+
       '<button type="button" data-fold aria-expanded="true" aria-controls="orders" aria-label="Свернуть"></button></div></header>'+
       '<div data-rule hidden role="status">У противника от 5 млн HP. На этот бой включён «Максимум» без лимитов и резервов карт. Можно выбрать ранг ульты.</div>'+
-      '<div data-mode-note hidden role="status"><span>Включён «Максимум» с ультой BBB. Лимиты и резервы сброшены. Автостарт сохранён.</span>'+
+      '<div data-mode-note hidden role="status"><span>Включён «Максимум» с ультой BBB. Лимиты и резервы сброшены. Проверьте автостарт перед боем.</span>'+
       '<button type="button" data-accept>Понятно</button></div>'+
       '<main id="orders"><fieldset><div class="body"><div class="tactics">'+
       '<div data-pvp class="checks" hidden><b data-side></b><small data-balance></small>'+
