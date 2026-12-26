@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AnimeSSS — Астра · Автобой PvE
 // @namespace    https://animesss.tv/
-// @version      1.11.3
+// @version      1.12.0
 // @description  Автобой PvE и PvP. В командном бою передаёт роль и темп через Cloudflare. При первом входе на каждой версии отправляет в Discord ник, клуб, сайт, версию, IP, страну и User-Agent. Журнал и счёт PvP уходят в Cloudflare после боя.
 // @homepageURL  https://github.com/Grizordin/Astra
 // @supportURL   https://github.com/Grizordin/Astra/issues
@@ -32,7 +32,7 @@
   const practice=query.get('cw_dummy')==='1';
   const onRange=root=>practice && root?.dataset.battleId==='0' && root.hasAttribute('data-range-on') &&
     !!root.querySelector('[data-range-total]');
-  if (self!==top || !['animesss.tv','animesss.com'].includes(location.hostname) || (!practice && query.get('cw_preview')==='1')) return;
+  if (self!==top || !['animesss.tv','animesss.com'].includes(location.hostname) || (query.has('cw_lab') || !practice && query.get('cw_preview')==='1')) return;
   const inBattle=!!route || (location.pathname==='/index.php' && query.get('do')==='clubs_war_battle');
   const installed=Symbol.for('animesss.astra.autobattle');
   if(window[installed])return; window[installed]=true;
@@ -372,7 +372,7 @@
          (!lastBoard || lastBoard.id!==+b.id || at-lastBoard.at>=15000 || (outcome && !lastBoard.outcome))){
         const values=[b.attack_hp,b.hp,...[0,1].map(i=>Array.isArray(data.lanes)?data.lanes.find(x=>x?.id===i)?.shield:null),
           data.teams?.attack?.total_damage,data.teams?.defend?.total_damage].map(n=>nn(n)??'-');
-        const label='PvP '+v.side+' · HP '+values.slice(0,2).join('/')+' · щит '+values.slice(2,4).join('/')+
+        const label=(b.invasion?'Вторжение':'PvP '+v.side)+' · HP '+values.slice(0,2).join('/')+' · щит '+values.slice(2,4).join('/')+
           ' · урон '+values.slice(4).join('/')+(outcome?' · итог':'');
         next.board={id:'m:'+at+':board',ts:at,kind:'attempt',mode:'unknown',
           method:'unknown',qty:0,reason:label.slice(0,100)};
@@ -460,15 +460,30 @@
         deadline:now()+Math.max(0,endAt-at)+20000,outcome:s.terminal?'ended':'',dom:true,
         damage:nn(s.mine),actionCount:nn(s.ownCount),spent:s.reported||{}},screenDelta(s,at));
     }
+    const preStart=[];
+    function preflight(id,mode,reason){
+      if(!battle || !id || !reason)return;
+      if(preStart.length>=12)preStart.shift();
+      preStart.push({battle:id,mode,reason:reason.slice(0,95),at:now()});
+    }
     function mark(mode,kind,extra={}){
       if(!battle)return;
       if(kind==='start'){
         armed=true;
         const initial=snap?.board;
-        update([...(snap?.recent||[]),...(initial?[initial]:[]),...(snap?.ward?[snap.ward]:[])]);
+        const waits=preStart.splice(0).filter(x=>x.battle===snap?.battleId).map((x,i)=>{
+          const ts=Math.max(snap.start,x.at+drift);
+          return {id:'m:'+ts+':wait:'+i,kind:'attempt',mode:x.mode,ts,method:'unknown',qty:0,reason:x.reason};
+        });
+        update([...waits,...(snap?.recent||[]),...(initial?[initial]:[]),...(snap?.ward?[snap.ward]:[])]);
         if(initial)lastBoard={id:snap.battleId,at:snap.at,label:initial.reason};
       }
       if(!active||active.sealed)return;
+      if(kind==='start' && active.session.version!==version){
+        const old=active.session.version;
+        active.session.version=version;
+        diagnostic(mode,'Смена версии '+old+' → '+version);
+      }
       if(kind==='stop' && latest && !latest.logged)outcome(latest.issuedAt,'uncertain');
       if(kind==='stop' || kind==='start'){
         const ts=now()+drift;
@@ -487,12 +502,14 @@
       const labels=[];
       for(const r of ['c','d','e']){
         let why;
-        if(s.cooling?.[r])why='откат';
+        if(locks?.['verify-'+r]>at)why='проверка расхода';
+        else if(s.cooling?.[r])why='откат';
         else if(cfg.limit[r]!=null && s.spent?.[r]==null)why='нет счётчика';
         else if(cfg.limit[r]!=null && s.spent[r]>=cfg.limit[r])why='лимит';
         else if(s.stock?.[r]!=null && s.stock[r]<=cfg.keep[r])why=s.stock[r]?'резерв':'нет карт';
         else if(!s.hand?.includes(r) && !s.batch)why='нет в руке';
         else if(s.stock?.[r]==null)why='запас неизвестен';
+        else if(s.hand?.includes(r) && !s.exactHand?.includes(r))why='карта недоступна';
         else why=mode==='max' && !s.guarding?'нет доступного выбора':'слабее луча';
         labels.push(r.toUpperCase()+' '+why);
       }
@@ -534,7 +551,9 @@
       persist([{id:'m:'+m.ts+':attempt',kind:'attempt',mode:m.mode,ts:m.ts,
         method:m.kind==='beam'?'basic':m.kind==='card'?'supply':'ultimate',
         rank:m.rank,qty:m.qty,combo:m.combo,weak:m.weak,energy:m.energy,
-        reason:(label+' · '+m.reason+(status==='refused'?' · '+refusal(error):'')).slice(0,100)}]);
+        reason:(label+(status==='counters' && error?.ownCount!=null && m.before!=null && error.ownCount>m.before?
+          ' · №'+error.ownCount+(error.guarding?' · щит':m.damageBefore!=null && error.mine>=m.damageBefore?
+            ' · прирост урона '+(error.mine-m.damageBefore):''):'')+' · '+m.reason+(status==='refused'?' · '+refusal(error):'')).slice(0,100)}]);
       if(status==='screenRefusal'||status==='refused'||status==='cooldown'||status==='missing')latest=null;
     }
     // Sum repeated waits in half-minute windows. Keep disconnects, settings,
@@ -710,7 +729,7 @@
       window.addEventListener('pagehide',()=>{disabled=true;clearTimeout(timer);});
       window.addEventListener('pageshow',()=>{disabled=false;later(battle?20000:6000);});
     }
-    return {capture:safe(capture),backfill:safe(backfill),mark:safe(mark),pump,request:safe(request),manual:safe(manual),
+    return {preflight:safe(preflight),capture:safe(capture),backfill:safe(backfill),mark:safe(mark),pump,request:safe(request),manual:safe(manual),
       fromDOM:safe(fromDOM),intent:safe(intent),diagnostic:safe(diagnostic),outcome:safe(outcome),
       uncertain:safe(t=>outcome(t,'uncertain')),
       status:()=>!enabled?'Журналу нужен Tampermonkey':localFault?'Ошибка локального журнала':
@@ -752,7 +771,7 @@
         }
         if(!witnessedStart)return;
           for(const e of s.events){
-            if(e?.user_id!==viewer.user_id || e.kind!=='ultimate' || e.data?.rank!=='b' ||
+            if(!viewer.user_id || e?.user_id!==viewer.user_id || e.kind!=='ultimate' || e.data?.rank!=='b' ||
               !int(e.id) || bEvents.has(e.id))continue;
             confirmedB+=3;
             bEvents.add(e.id);
@@ -760,22 +779,23 @@
         budgetB=Math.max(budgetB||0,confirmedB,reservedB,stock==null||initialB==null?0:initialB-stock);
         }
         function clocks(data) {
-          if(int(data.rank_cooldown_ms)!=null)delay=int(data.rank_cooldown_ms);
+          const period=int(data.viewer?.rank_cooldown_ms??data.rank_cooldown_ms);
+          if(period!=null)delay=period;
           for(const r of stockRanks){
-            const at=int(data.rank_ready_at_ms?.[r]);
+            const at=int(data.rank_ready_at_ms?.[r]??data.viewer?.rank_ready_at_ms?.[r]);
             if(at!=null)rankReady[r]=Math.max(at,rankReady[r]||0);
           }
           if(delay && viewer.user_id)for(const e of Array.isArray(data.events)?data.events:[]){
             const d=e?.data, r=d?.rank;
             if(e.user_id===viewer.user_id && ['hit','ultimate'].includes(e.kind) && d?.spent && !d.guard &&
               stockRanks.includes(r) && int(e.at_ms) && (d.total_damage>0 || d.core>0 || d.gate>0 || d.shield>0))
-              rankReady[r]=Math.max(rankReady[r]||0,e.at_ms+delay);
+              rankReady[r]=Math.max(rankReady[r]||0,e.at_ms+(int(d.rank_cooldown_ms)??(r==='b'?2000:delay)));
           }
         }
         function privateView(v,revision,at) {
           if(!v || revision<ownRev || viewer.user_id && v.user_id && v.user_id!==viewer.user_id)return;
           ownRev=revision;
-        const next=fields(v,'user_id club_id joined switch_from other_battle_id no_hero spectator side lane_no ready_at_ms ultimate_ready_at_ms energy damage shield_blocked action_count spent_e spent_d spent_c spent_b');
+        const next=fields(v,'user_id club_id joined after_shield shield_cooldown_ms switch_defence switch_from other_battle_id no_hero spectator side lane_no ready_at_ms ultimate_ready_at_ms energy damage shield_blocked action_count spent_e spent_d spent_c spent_b');
         if ('hero' in v) next.hero=fields(v.hero,'attack_bonus_bps strike_power defense_bonus_bps shield_power');
       if ('series_first' in v) next.series_first=lowerRank(v.series_first);
       if ('series_second' in v) next.series_second=lowerRank(v.series_second);
@@ -790,7 +810,7 @@
           viewer={...viewer,...next};
         }
         function emit(at,events=[],casts) {
-          if(!shared || !at || !viewer.user_id)return;
+          if(!shared || !at || (!viewer.user_id && !(viewer.joined && viewer.club_id && shared.battle?.invasion)))return;
           if(state?.id===battle && at<state.at){
             journal.backfill(battle,viewer.user_id,events);
             return;
@@ -804,6 +824,8 @@
           const b=s?.battle, rev=int(b?.revision), at=int(s?.server_time_ms);
           if(+b?.id!==battle || !at || (s.events!=null && !Array.isArray(s.events)))return;
           if(!s.events)s={...s,events:[]};
+          if(shared?.battle?.invasion && !Object.hasOwn(b,'invasion'))
+            s={...s,battle:{...b,invasion:shared.battle.invasion}};
           if(rev<shared?.battle?.revision || at<shared?.server_time_ms){
             historyOnly(s);
             return;
@@ -819,7 +841,7 @@
         }
           if(s.viewer)privateView(s.viewer,rev,at);
           const scores=s.scores?.[viewer.side];
-          const mine=Array.isArray(scores) && scores.find(x=>x?.uid===viewer.user_id);
+          const mine=viewer.user_id && Array.isArray(scores) && scores.find(x=>x?.uid===viewer.user_id);
           if(mine && rev>=ownRev && int(mine.blocked)!=null)viewer.shield_blocked=int(mine.blocked);
           estimateB(s);
           if(team && rev>=ownRev)viewer.tactics={...viewer.tactics,...fields(team,'awake_ms')};
@@ -882,7 +904,10 @@
                 journal.outcome(meta.issuedAt,'accepted');
               }
               journal.capture({ok:true,battle_id:battle,...fields(r,'result server_time_ms event_id cast_id')},meta);
-              if(r.private?.viewer)privateView(r.private.viewer,int(r.private.revision)??ownRev,int(r.server_time_ms));
+              if(r.private?.viewer && (int(r.private.revision)??ownRev)>=ownRev){
+                privateView(r.private.viewer,int(r.private.revision)??ownRev,int(r.server_time_ms));
+                clocks({viewer:r.private.viewer});
+              }
               emit(int(r.server_time_ms));
               if(check?.meta===meta)check=null;
             },e=>{
@@ -932,6 +957,37 @@
         }});
       }
     }
+  }
+
+  // The practice engine bypasses War Live and fetch. Count native triples locally.
+  function watchAstraPractice(site){
+    let hooked=false;
+    function attach(){
+      const factory=site.AnimeSSSBattlePreview;
+      if(hooked || typeof factory?.create!=='function')return;
+      const create=factory.create;
+      factory.create=function(...args){
+        const game=Reflect.apply(create,this,args),root=args[0];
+        if(!game?.dummy || args[5] || typeof game.request!=='function')return game;
+        const request=game.request;
+        return {...game,request(action,body){
+          let own=null;
+          if(action==='battle_supply' && +body?.quantity===3 && onRange(root) && running && !pending){
+            try{observeSiteSeries(root,body);own=pending;}catch{}
+          }
+          const result=Reflect.apply(request,game,arguments);
+          if(own)Promise.resolve(result).then(r=>{
+            if(pending===own && r?.ok)own.outcome='accepted';
+          },()=>{if(pending===own)own.outcome='refused'});
+          return result;
+        }};
+      };
+      hooked=true;
+    }
+    document.addEventListener('load',e=>{
+      if(e.target?.tagName==='SCRIPT' && e.target.src.includes('moon-training.js'))attach();
+    },true);
+    attach();
   }
 
   // Tampermonkey owns preferences on both mirrors. The page's old settings are read once.
@@ -1169,8 +1225,9 @@
         s.at<plan.at && (!live?.switchUntil || s.at<live.switchUntil));
       const switchLabel=selection?.duty==='attack'?label==='Перейти в атаку':
         ['Защищать другой город','Перейти в защиту'].includes(label);
-      const allowed=label==='Вступить в бой' && !live?.otherBattle || transfer && switchLabel;
-      if(selection?.explicit && plan.role!=='pve' && plan.role!==selection.duty){
+      const raid=!!s.view?.invasion && label==='Защитить город';
+      const allowed=(label==='Вступить в бой' || raid) && !live?.otherBattle || transfer && (switchLabel || raid);
+      if(selection?.explicit && plan.role!=='pve' && plan.role!==selection.duty && !(raid && selection.duty==='defend' && selection.id===String(plan.id))){
         release();return say('Жду подтверждения стороны выбранного боя');
       }
       if(!allowed){release();return say('Смена боя недоступна или нет команды координатора')}
@@ -1277,7 +1334,7 @@
          (known?.mode && known.mode!==type) ||
          (type==='pvp' ? !s.pvp || !['attack','defend'].includes(role) ||
            (s.phase!=='scheduled' && !!s.view.fault && !(known?.joined===false &&
-             s.view.fault.startsWith('Вступите в PvP') && (!positionSide(root)||positionSide(root)===role))) : type!=='pve' || known?.side==='defend'))return null;
+             s.view.fault.startsWith('Вступите в PvP') && (s.view.invasion||!positionSide(root)||positionSide(root)===role))) : type!=='pve' || known?.side==='defend'))return null;
       return {id:s.ident,at,end,who:String(who),mode,role:s.pvp?role:'pve'};
     }
     const same=(a,b)=>!!(a && b && a.id===b.id && a.at===b.at && a.who===b.who &&
@@ -1383,10 +1440,28 @@
       if(owned && get(active)?.owner===owner)put(active,{...owned,owner:'',until:0});
       owned=planned=null;
     }
+    let lastWait='',waitAt=0;
     function tick(root,s){
+      if(box && !running && !starting && prefs.auto && s.phase==='battle' &&
+         +prefs.skip?.id!==s.ident && root.dataset.spectator!=='true' && !s.current?.spectator){
+        const why=s.safety || (!info(root,s)?'нет времени или стороны':document.hidden?'вкладка скрыта':
+          anyModal()?'открыто окно игры':checking?'сверка карт':!s.ready?'жду готовность':
+          /другой вкладке/.test(tip?.textContent)?'другая вкладка':
+          /координатора/.test(tip?.textContent)?'выбор координатора':'');
+        if(why && why!==lastWait && s.time-waitAt>=1000){
+          waitAt=s.time;lastWait=why;
+          records?.preflight?.(s.ident,mode,'Автостарт · '+why);
+        }
+      }
       if(!box || running || starting)return;
       if(s.time<retryAt && !s.terminal)return;
       const here=info(root,s);
+      // A different saved side must not silently turn a failed resume into a new start.
+      const priorRun=get(active);
+      if(here && priorRun?.id===here.id && priorRun.at===here.at && priorRun.who===here.who &&
+          priorRun.role && priorRun.role!==here.role && (!s.view?.invasion || held(priorRun))){
+        tip.textContent='Проверяю смену стороны боя';return;
+      }
       let saved=null, resume=false;
       for(const k of [active,scheduled]){
         const p=get(k);
@@ -1461,7 +1536,7 @@
       }
       start(true);
     }
-    return {attach,tick,changed,cancel,claim,valid,leave,armed:()=>!!planned,
+    return {time:(root,s)=>info(root,s)?.at,attach,tick,changed,cancel,claim,valid,leave,armed:()=>!!planned,
       checkpoint:guard=>refresh({guard}),canFire:()=>!owned || get(active)?.owner===owner};
   }
 
@@ -1519,7 +1594,7 @@
         if(selected.explicit || selected.multiple)return selected;
       }
       const fronts=document.querySelectorAll('[data-cw-server-clock][data-start="'+plan.at+'"],a[data-cw-header][data-start="'+plan.at+'"]');
-      if(fronts.length>1)return null;
+      if(new Set(Array.from(fronts).filter(e=>e.dataset.phase!=='result').map(e=>e.dataset.battleId)).size>1)return null;
       return {id:String(plan.id)};
     }
     const key=(name,at)=>'astra:visit:'+name+':'+Math.floor(at/day);
@@ -1563,7 +1638,7 @@
           }
           if(!entries?.length || !allowed() || GM_getValue(k+':lock')?.uid!==uid)return;
           const {at}=entries[0],club=identify().clubId, multiple=entries.length>1;
-          if(entries.some(e=>e.at!==at) || multiple && !entries.some(e=>e.duty==='attack'))return;
+          if(entries.some(e=>e.at!==at) || multiple && entries.some(e=>!['attack','defend'].includes(e.duty)))return;
           const early=now%day<travelAt;
           if(!early || multiple)GM_setValue(k+':links',entries);
           const priorChoice=GM_getValue(k+':choice');
@@ -1576,7 +1651,7 @@
           const command=decision?.id?decision:previous?.explicit?previous:null;
           const joined=GM_getValue(k+':joined');
           const match=command?entries.find(e=>e.id===String(command.id)&&e.duty===command.duty):
-            entries.find(e=>e.id===joined)||entries.find(e=>e.duty==='attack')||entries[0];
+            entries.find(e=>e.id===joined)||entries.find(e=>e.duty==='attack')||(!multiple?entries[0]:null);
           if(!match || Date.now()+skew>=match.end)return;
           const opts=GM_getValue('astra:panel:1:'+name);
           if(String(opts?.skip?.id)===match.id && opts.skip.at===match.at)return;
@@ -1614,9 +1689,86 @@
     return {mark,choice};
   }
 
+  // Use only this room's samples. Boss powers may differ across pulses.
+  function rememberPulse(history,i){
+    if(!(i?.power>0))return;
+    if(i.boss || i.pulse>0 && i.pulse%6===0){
+      history.boss=Math.max(history.boss||0,i.power);
+      if(i.monster)history.bosses[i.monster]=i.power;
+    }else history.normal=i.power;
+  }
+  // Compare time to victory, then the remaining HP at the deadline.
+  // The light and reinforced rates are provisional until measured on the range.
+  function racePlan({hp,enemy,left,incoming,out,shield=0,total=1,oldLoss=0,oldWard=0,pulses,urgent=0}){
+    if(!(hp>0 && enemy>0 && left>0))return null;
+    const n=Math.min(100,total),full=Math.max(0,out+oldLoss),hit=incoming+oldWard;
+    const credit=Math.min(shield,hit*2);
+    const baseTime=full?enemy/full:Infinity;
+    const lossAt=t=>pulses?pulses(t):Math.max(0,t*hit-credit);
+    const horizon=Math.min(left,baseTime);
+    const gap=lossAt(horizon)-hp+Math.max(0,enemy-full*horizon)+1;
+    const danger=urgent>0 || hit>0 && hp+credit<=hit*5 && baseTime>1;
+    let best;
+    function offer(count,level,loss,ward){
+      const dps=Math.max(0,full-loss),eta=dps?enemy/dps:Infinity;
+      const time=Math.min(left,eta);
+      const residual=hp-Math.max(0,lossAt(time)-ward*time);
+      const margin=residual-Math.max(0,enemy-dps*time);
+      const alive=residual>0 && (!urgent || count>=urgent || eta<1);
+      const win=alive && (eta<=left || margin>0);
+      const score=win?(eta<=left?1e9-time*1000:1e8)-loss*.001-count*.0001:
+        (alive?0:-1e7)+Math.max(-9999999,Math.min(9999999,margin));
+      if(!best || score>best.score)best={score,count,level,loss,ward,eta,win,margin};
+    }
+    offer(0,0,0,0);
+    if(best.win || !hit)return best;
+    for(let k=1;k<=n;k++){
+      // Light defence uses only a gap in attack rank availability.
+      offer(k,1,k*90,k*85);
+      offer(k,2,k*344,k*375);
+      if(danger || gap>375*n*horizon)offer(k,3,k*550,k*515);
+      if(danger)offer(k,4,k*1021,k*674);
+    }
+    return best;
+  }
+  function invasionPlan(v,at,left,out,total,previous,history={},prior={}){
+    const i=v.invasion,hp=v.attackHP,enemy=v.defendHP;
+    if(!(hp>0 && enemy>0 && left>0 && i.interval>0 && i.power>0))return null;
+    const next=i.next>0?i.next:at+i.interval;
+    const skip=Math.max(0,Math.ceil((at-next)/i.interval));
+    const pulse=Math.max(1,i.pulse||1)+skip;
+    const normal=history.normal||i.power,boss=history.boss||normal;
+    const power=skip?(pulse%6===0?boss:normal):i.power;
+    const seconds=Math.max(.1,(next+skip*i.interval-at)/1000);
+    const pulses=t=>{
+      const n=Math.max(0,1+Math.floor((1000*t+at-next)/i.interval)-skip);
+      if(!n)return 0;
+      const extra=Math.floor((pulse+n-1)/6)-Math.floor(pulse/6);
+      return power-Math.min(power,v.shield||0)+(n-1-extra)*normal+extra*boss;
+    };
+    const rate=(5*normal+boss)*1000/i.interval/6;
+    const urgent=seconds<=5 && seconds<=left && power>=hp+(v.shield||0) && enemy>out*seconds?
+      Math.min(total,Math.ceil((power-hp+1-(v.shield||0))/9792)):0;
+    const plan=racePlan({hp,enemy,left,incoming:rate,out,total,pulses,urgent,oldLoss:prior.loss||0});
+    plan.urgent=urgent;
+    if(urgent && plan.count<urgent)Object.assign(plan,{count:urgent,level:4,loss:urgent*1021,ward:urgent*674});
+    return [plan.count,Math.round(rate),Math.round(out),Math.ceil(hp/rate),Math.ceil(Math.min(left,plan.eta)),plan];
+  }
+  function shieldAction(s,level,now,lastLight){
+    if(!level || !s.view?.home || s.view.shield==null ||
+       (!s.view.estimated && s.view.shield>=s.view.shieldMax))return false;
+    const charged=s.charge>=100 && s.canUlt && s.laneFree && !s.ultDelay;
+    if(charged)return level>=3 && s.guardSpend && (s.view.estimated ||
+      s.view.shieldMax-s.view.shield>=(s.current?.guardUlt?.b||9792));
+    if(s.series?.rank)return level>=2 && s.guardSpend && !s.handOnly;
+    if(level===4)return true;
+    if(level!==1 || now-lastLight<10000 || !s.hand?.length)return false;
+    return s.hand.every(r=>s.rankWait?.[r]>200);
+  }
   function astraTeam(){
-    let assignedAt=0,storage='',firstJoin=0,socket=null,key='',member='',next=0,until=0,attempt=0,view=null,role=null,last='',sentAt=0,sample=null;
-    let forecast=null,status='',series=[],local=1,decision=0,latest=null;
+    let previousStrategy='',lastFailure='',assignedAt=0,storage='',firstJoin=0,socket=null,key='',member='',next=0,until=0,attempt=0,view=null,role=null,last='',sentAt=0,sample=null;
+    let history={bosses:{}},plan=null,lastLight=-Infinity;
+    let forecast=null,status='',series=[],local=0,decision=0,latest=null;
     const connected=()=>socket?.readyState===1;
     document.addEventListener('visibilitychange',()=>{
       if(document.hidden && latest && connected()){
@@ -1626,37 +1778,69 @@
     function close(reset=true){
       const old=socket;socket=null;
       if(old)try{old.close()}catch{}
-      if(reset){key='';assignedAt=0;role=null;latest=null;next=until=attempt=0;local=1;forecast=null;series=[];sample=null;decision=0;status=''}
+      if(reset){history={bosses:{}};plan=null;lastLight=-Infinity;key='';assignedAt=0;role=null;latest=null;next=until=attempt=0;local=0;forecast=null;series=[];sample=null;decision=0;status=''}
+    }
+    function level(){
+      if(!latest || !role?.[2])return 0;
+      const now=Date.now(),fresh=connected() && now-assignedAt<15500;
+      if(latest.s.view.invasion && !fresh)return 0;
+      const count=fresh?role[4]:local;
+      if(role[2]>count)return 0;
+      if(latest.s.view.siege!=='pair')return 4;
+      if(!forecast || now-forecast[0]>6500)return 0;
+      // An explicit all-defence order can include every member.
+      if(role[2]<=plan?.urgent)return 4;
+      if(count>1 && count===role[3] && count>local && fresh)return 4;
+      return role[2]<=local ? plan?.level||0 : count>local && fresh ? 1 : 0;
     }
     function target(v){
-      if(!v?.home)return false;
-      if(role && Date.now()-assignedAt<15500 && role[2]>0)return role[2]<=role[4];
-      // Retain the last queue position during outages, never send every client to shield.
-      return role?.[2]>0 ? role[2]<=local : false;
+      const l=level();
+      if(!l)return false;
+      const s=latest.s;
+      if(v.siege!=='pair')return true;
+      const options=effective(s,cfg);
+      const canUlt=s.canUlt && options.ult && s.charge>=100 && canAffordUlt(s,options);
+      const series=s.series?.rank;
+      if((l===2 || l===3 && !canUlt) && (!options.batch || !series || !canSpendSeries(s,options,series)))return false;
+      if(l===2 && !v.estimated && v.shieldMax-v.shield<3*(s.current?.guardPower?.[series]||0))return false;
+      return shieldAction({...s,canUlt,view:v},l,Date.now(),lastLight);
     }
     function analyse(s,now){
       const v=s.view,side=s.side==='attack', hp=side?v.attackHP:v.defendHP,enemy=side?v.defendHP:v.attackHP;
       const total=role?.[3]||1, k=role?.[4]??1;
-      if(now-decision<2000||!hp||v.shield==null||!v.shieldMax)return;
+      rememberPulse(history,v.invasion);
+      if(now-decision<2000||!hp||(!v.invasion && (v.shield==null||!v.shieldMax)))return;
       decision=now;
-      series.push({now,hp,enemy,shield:v.shield});
+      series.push({now,hp,enemy,shield:v.shield,guard:s.guarding,blocked:s.current?.blocked});
       series=series.filter(x=>now-x.now<=12000);
       const old=series[0],dt=(now-old.now)/1000;
       if(dt<4)return;
       const incoming=Math.max(0,(old.hp-hp)/dt),out=enemy?Math.max(0,(old.enemy-enemy)/dt):0;
-      const ratio=v.shield/v.shieldMax;
-      const danger=incoming>0 && (hp/incoming<Math.min(s.left||600,enemy&&out?enemy/out:Infinity) || incoming>out);
-      // A disappearing shield alone can be expiry. Require actual HP damage to reinforce.
-      local=Math.max(1,Math.min(Math.max(1,total-1),k+
-        (ratio<=.15 && danger?1:ratio>=.6 || !incoming && v.shield>old.shield?-1:0)));
+      if(v.siege!=='pair'){
+        local=incoming>0 && v.shield<=v.guardAt?Math.min(total,k+1):v.shield>=v.strikeAt?0:k;
+        forecast=[now,local,Math.round(incoming),0,incoming?Math.ceil(hp/incoming):null,null];
+        return;
+      }
+      if(!enemy || !(s.left>0))return;
+      const assigned=Math.min(k,plan?.count||0);
+      const fraction=assigned?assigned/plan.count:0;
+      const oldLoss=(plan?.loss||0)*fraction,oldWard=(plan?.ward||0)*fraction;
+      if(v.invasion){
+        const result=invasionPlan(v,s.at,s.left,out,total,k,history,{loss:oldLoss});
+        plan=result?.[5]||null;
+        local=plan?.count||0;
+        forecast=result?[now,...result.slice(0,5)]:null;
+        return;
+      }
+      plan=racePlan({hp,enemy,left:s.left,incoming,out,shield:v.shield,total,oldLoss,oldWard:incoming?oldWard:0});
+      local=plan?.count||0;
       forecast=[now,local,Math.round(incoming),Math.round(out),
-        incoming?Math.ceil(hp/incoming):null,enemy&&out?Math.ceil(enemy/out):null];
-
+        incoming?Math.ceil(hp/incoming):null,out?Math.ceil(enemy/out):null];
     }
     function report(force=false){
       if(!connected()||!latest)return;
       const {s,play}=latest,now=Date.now();
-      const state=play+'-'+Number(s.guarding)+'-'+local;
+      const state=play+'-'+local;
       if(!force && now-sentAt<10000 && (state===last || now-sentAt<500))return;
       const dt=sample?(now-sample.at)/1000:0;
       const rate=(x,y)=>dt>0 && x!=null && y!=null?Math.min(1000000,Math.max(0,Math.round((x-y)/dt))):0;
@@ -1667,33 +1851,34 @@
     }
     function update(root,s){
       const now=Date.now(), c=s.current, club=String(c?.club|| (state?.id===s.ident && state.club) ||player().clubId||'');
-      const start=c?.start|| (key && state?.id===s.ident && state.start) ||+document.querySelector('[data-start][data-battle-id="'+s.ident+'"]')?.dataset.start;
+      const start=c?.start|| (state?.id===s.ident && state.start) || autoStart.time?.(root,s) ||+document.querySelector('[data-start][data-battle-id="'+s.ident+'"]')?.dataset.start;
       if((c?.joined || root.dataset.joined==="true") && start && s.ident && !s.terminal && root.dataset.spectator!=='true' && start%86400000===61200000)
         travel.mark(player().nick,s.ident,start);
       if(!s.pvp||!s.view?.home||s.terminal||!s.ident||!['2','440'].includes(club)||root.dataset.spectator==='true'||
          !['attack','defend'].includes(s.side)||!start||start%86400000!==61200000||s.at<start-60000||s.at>=start+600000||
          !(running || starting || prefs.auto && (s.phase==='scheduled'||autoStart.armed()) && +prefs.skip?.id!==s.ident) ||
-         !(c?.joined || root.dataset.joined==='true' || (key && !c && running)) || c?.spectator){
+         !(c?.joined || root.dataset.joined==='true' || (!c && running && !s.safety && positionSide(root)) || (key && !c && running)) || c?.spectator){
         if(key)close();
         return;
       }
       const path='/group/'+s.ident+'/'+club+'/'+s.side;
       if(key!==path){
         close();key=path;firstJoin=now;
+        if(s.view.siege!=='pair')local=1;
         storage='astra:team:'+club+':'+(c?.owner||player().nick);
         let saved=GM_getValue(storage);
         if(saved?.path!==path||saved?.start!==start){
           saved={path,start,id:crypto.randomUUID()};GM_setValue(storage,saved);
         }
         member=saved.id;
-        if(saved.role?.[2]>0){role=saved.role;local=role[4];assignedAt=saved.assignedAt||0}
+        if(saved.role?.[2]>0){role=saved.role;assignedAt=saved.assignedAt||0}
 
       }
       const waiting=s.phase==='scheduled' && prefs.auto;
       const play=+((waiting || starting || running && s.phase==='battle' && !s.safety) && !s.badConnection && !document.hidden &&
         now>=manualUntil && !anyModal() && (!s.noHero||s.guardSpend));
       latest={s,play};
-      if(play && running)analyse(s,now);
+      if(play && running && s.phase==='battle')analyse(s,now);
       if(socket && now>until+3000){close(false);next=now}
       if(!socket && now>=next){
         next=now+Math.min(30000,2000*2**Math.min(4,attempt++))+Math.random()*1000;
@@ -1713,10 +1898,14 @@
           role=v;assignedAt=Date.now();until=assignedAt+15500;attempt=0;
           if(v[2] && (changed || GM_getValue(storage)?.role?.[2]!==v[2]))
             GM_setValue(storage,{path:key,start,id:member,role:v,assignedAt});
-          if(changed && running)records?.diagnostic(mode,'Очередь №'+v[1]+' · щиты '+v[4]+'/'+v[3]);
+          if(changed){
+            const msg='Очередь №'+v[1]+' · щиты '+v[4]+'/'+v[3];
+            if(running)records?.diagnostic(mode,msg);
+            else records?.preflight?.(s.ident,mode,msg);
+          }
           schedule(0);
         };
-        ws.onclose=()=>{if(socket===ws){socket=null;next=Math.max(next,Date.now()+1500)}};
+        ws.onclose=()=>{if(socket===ws){socket=null;next=Math.max(next,Date.now()+1500);if(running)records?.diagnostic(mode,'Координатор · связь потеряна')}};
       }
       report();
       status=role?'№'+role[1]+' · '+(connected() && now-assignedAt<15500?'в группе '+role[5]+' · защита '+role[4]+'/'+role[3]:'связь потеряна · локально'):
@@ -1725,12 +1914,27 @@
     window.addEventListener('pagehide',()=>close());
     return {tick(root,s){
       try{update(root,s)}catch{status='Координатор недоступен'}
+      if(running && s.view?.invasion && !s.safety){
+        const failure=!key?'нет группы':!connected() && Date.now()-firstJoin>2500?'нет соединения':
+          connected() && !role && Date.now()-firstJoin>3000?'нет ответа':'';
+        if(failure && failure!==lastFailure)records?.diagnostic(mode,'Координатор · '+failure+' · атака');
+        lastFailure=failure;
+      }
       const el=ui?.querySelector('[data-team-info]');
-      const label=status || (s.view?.home?'Автоматическое распределение':'');
-      if(el&&el.textContent!==label)el.textContent=label;
+      const raid=s.view?.invasion;
+      const hit=raid?.next>s.at && raid.power>0?' · '+(raid.boss?'Босс':'Удар')+' '+raid.power+' через '+Math.ceil((raid.next-s.at)/1000)+' с':'';
+      const label=(status || (s.view?.home?'Автоматическое распределение':''))+hit;
+      const strategy=key && role && s.view?.siege==='pair'?' · '+['Наступление','Лёгкая защита','Серии в щит','Усиленное сдерживание','Критическая защита'][level()]:'';
+      if(running && strategy && strategy!==previousStrategy)records?.diagnostic(mode,'Тактика'+strategy);
+      previousStrategy=strategy;
+      if(el && el.dataset.strategy!==strategy)el.dataset.strategy=strategy;
+      if(el)el.dataset.teamSide=s.view?.invasion?'attack':'';
+      if(el&&el.textContent!==label+strategy)el.textContent=label+strategy;
       const estimate=forecast && latest?.play && role && Date.now()-forecast[0]<6500 ? JSON.stringify(forecast):'';
       if(el&&el.dataset.estimate!==estimate)el.dataset.estimate=estimate;
-    },close,target,active:()=>!!key,pending:()=>!!key && !role && Date.now()-firstJoin<650};
+    },close,target,level,
+    spent(s){if(s.guarding)lastLight=Date.now()},
+    active:()=>!!key,pending:()=>!!key && !latest?.s.view?.invasion && !role && Date.now()-firstJoin<650};
   }
 
   function player(){
@@ -1741,9 +1945,9 @@
     const club=Array.from(document.querySelectorAll('a[href*="/clubs/"]')).find(a=>a.textContent.trim()==='Мой клуб');
     return {nick:nick.trim(),clubId:club?.pathname?.match(/^\/clubs\/(\d+)/)?.[1]};
   }
-  const journal=practice?null:astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.11.3',battle:inBattle,identity:player});
+  const journal=practice?null:astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.12.0',battle:inBattle,identity:player});
   const preferences=astraPreferences(), autoStart=practice?null:astraAutoStart(), travel=practice?null:astraTravel(player,inBattle), team=practice?null:astraTeam();
-  const services=practice?null:astraServices({version:'1.11.3',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
+  const services=practice?null:astraServices({version:'1.12.0',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
   if(!inBattle)return;
   const site=typeof unsafeWindow!=='undefined'?unsafeWindow:window;
   const ranks = ['e', 'd', 'c'];
@@ -2014,7 +2218,7 @@
     if (seek?.size && seek.size<3) {
       const fresh=choices.filter(o=>!seek.has(o.rank));
       if (fresh.length) {
-        if(mode==='max')return (cfg.weakFirst && fresh.find(o=>o.rank===s.weak)) || fresh[0];
+        if(mode==='max')return (cfg.weakFirst && fresh.find(o=>o.rank===s.weak && o.power>=fresh[0].power))||fresh[0];
         choices.splice(0,choices.length,...fresh);
       } else if(mode==='max' && s.series){
         // Repeating a rank preserves progress. Prefer actual damage over weakFirst here.
@@ -2025,7 +2229,7 @@
       const enough = choices.filter(o => o.power >= needed);
       if (enough.length) return enough.sort((a,b) => a.cost-b.cost || a.count-b.count || strongest(a,b))[0];
     }
-    if (mode === 'max' && cfg.weakFirst && s.weak) return choices.find(o=>o.rank===s.weak) || choices[0];
+    if (mode === 'max' && cfg.weakFirst && s.weak) return choices.find(o=>o.rank===s.weak && o.power>=best.power) || best;
     return choices[0];
   }
 
@@ -2044,7 +2248,7 @@
   function estimateDamage(s,mode,options){
     if(s.guarding || s.terminal)return null;
     const opt=effective(s,options), live=s.current;
-    const cooldown=(live?.cooldown||1000)/1000;
+    const cooldown=(s.hitCooldown||live?.cooldown||1000)/1000;
     const freeHit=s.noHero?0:s.beam*(484+96*1.5)/580;
     // The observed interval includes normal network overhead. Do not add it twice.
     const observed=s.measuredInterval||0;
@@ -2076,7 +2280,7 @@
     const seriesEnabled=opt.batch && !(s.series?.autoControl && !s.series.keyboard && !siteControls(s,opt));
     // The range replaces the 0/3 guide with the award label while ×3 is banked.
     const threeRanks=s.series && (s.practice || s.series.threeRanks);
-    const overhead=usable && seriesEnabled?(s.pvp && threeRanks?15.8/553:13.8/555):20/580;
+    const overhead=usable && seriesEnabled && threeRanks && s.rankDelay===4000 ? (600-13*2.4)/544.5-1 : usable && seriesEnabled?(s.pvp && threeRanks?15.8/553:13.8/555):20/580;
     const interval=Math.max(cooldown+overhead,observed);
     const chargeSeconds=Math.ceil((live?.cost||100)/(usable?12:8))*interval;
     const ultPeriod=Math.max((live?.ultCooldown??45000)/1000,chargeSeconds)+cast;
@@ -2097,15 +2301,17 @@
       const triples=seriesEnabled && s.maxBatch>=3 && !s.handOnly && (!s.practice || ranks.every(k=>perHit[k]>=3));
       // The PvE arena awarded fewer triples than the shadow trial. Use confirmed
       // card hits in max mode from battle 60, without extrapolating to PvP.
-      const field=triples && s.series && !s.pvp;
+      const field=triples && s.series && !s.pvp && !s.practice;
       // Three-rank PvP proxy: Dec 22 shadow trial, 540 card actions + 13 BBB.
       const modern=triples && threeRanks;
-      const single=field?{c:336,d:340,e:277}:modern?{c:162,d:126,e:126}:triples?{c:161,d:136,e:80}:{c:22,d:24,e:12};
-      const triple=field?{c:46,d:34,e:34}:modern?{c:42,d:47,e:37}:{c:52,d:57,e:56};
+      // Dec 26: mean of both BBB sessions, including 130.5 free attacks.
+      const four=modern && s.rankDelay===4000 && !s.noHero;
+      const single=four?{c:112,d:103.5,e:105}:field?{c:336,d:340,e:277}:modern?{c:162,d:126,e:126}:triples?{c:161,d:136,e:80}:{c:22,d:24,e:12};
+      const triple=four?{c:26,d:31,e:23.5}:field?{c:46,d:34,e:34}:modern?{c:42,d:47,e:37}:{c:52,d:57,e:56};
       // A blocked award eventually stops the chain. Allow only the part that
       // the smallest remaining rank budget can support, then model singles.
       const sample=ranks.reduce((n,k)=>n+single[k]+triple[k],0);
-      const scale=triples?Math.min(turns/sample,...ranks.map(k=>budget[k]/(single[k]+3*triple[k]))):0;
+      const scale=triples?Math.min(turns/(sample+(four?130.5:0)),...ranks.map(k=>budget[k]/(single[k]+3*triple[k]))):0;
       const used={};
       for(const k of ranks){
         used[k]=triple[k]*scale;
@@ -2114,6 +2320,9 @@
         total+=used[k]*3*power(k);
       }
       // Reallocate singles when a rank runs out. Remaining opportunities go to SSS.
+      const beamTurns=four?130.5*scale:0;
+      left-=beamTurns;
+      total+=beamTurns*s.beam*(1+63.5/130.5*.5);
       for(let pass=0;pass<3 && left>0.001;pass++){
         const eligible=ranks.filter(k=>budget[k]>0.001 && used[k]<rankSlots-0.001);
         const weight=k=>single[k]*(mode==='max' && opt.weakFirst?1+uptime*share(k)/Math.max(1,cycle.length):1);
@@ -2139,6 +2348,13 @@
   // in memory. No battle requests of our own, no request bodies, tokens or card IDs.
   let fieldRange=null;
   let state = null, latestStart = 0, laneUntil = 0, preparingUntil=0, buffUntil = 0, seq = 0;
+  function invasionInfo(b,v) {
+    const i=b?.invasion;
+    if(!i || b.mode!=='pvp' || !b.crystal || !b.duel_damage ||
+       int(b.defender_club_id)!==0 || !(int(b.attacker_club_id)>0) ||
+       v.side!=='attack' || int(v.club_id)!==int(b.attacker_club_id) || v.spectator)return null;
+    return {interval:int(i.interval_ms),power:int(i.power),next:int(i.next_ms),pulse:int(i.pulse),monster:String(i.monster||"").slice(0,48),boss:!!i.boss};
+  }
   function observe(data, started) {
     const b = data?.battle, v = data?.viewer, stamp = number(data?.server_time_ms);
     if (!data?.ok || !int(b?.id) || !stamp || !v || (routeId && +b.id !== routeId)) return;
@@ -2218,7 +2434,7 @@
       joined:v.joined, spectator:v.spectator, side:v.side, lane:int(v.lane_no), duration:number(b.ends_at_ms)-number(b.starts_at_ms),
       start:number(b.starts_at_ms), end:number(b.ends_at_ms), hp:number(b.hp), maxHP:number(b.max_hp),
       seriesStock:byRank(r=>r!=='b' && inv.ready?.['edc'.indexOf(r)]===true),
-      attackMaxHP:number(b.attack_max_hp),
+      invasion:invasionInfo(b,v),attackMaxHP:number(b.attack_max_hp),
       attackHP:number(b.attack_hp),duel:b.duel_damage,crystal:b.crystal,
       attackScore:number(data.teams?.attack?.total_damage),defendScore:number(data.teams?.defend?.total_damage),
       shield:int(home?.shield),shieldAt:int(data.lanesAt)??stamp,
@@ -2240,8 +2456,9 @@
       award:lowerRank(v.series_rank),ultCooldown:bounded(u.cooldown_ms,0,180000,45000),
       explicitLock:int(u.lane_lock_ms)!=null,
       budgetB:int(data.budgetB),
-      rankDelay:bounded(data.rank_cooldown_ms,0,60000,0),
-      rankReady:byRank(r=>int(data.rank_ready_at_ms?.[r])||0),
+      afterShield:!!v.after_shield,shieldCooldown:bounded(v.shield_cooldown_ms??rules.shield_cooldown_ms,0,30000,0),
+      rankDelay:bounded(v.rank_cooldown_ms??data.rank_cooldown_ms,0,60000,0),
+      rankReady:byRank(r=>int(data.rank_ready_at_ms?.[r]??v.rank_ready_at_ms?.[r])||0),
       slots:Array.isArray(inv.slots) ? inv.slots.slice(0,3).map(x=>lowerRank(x?.rank || x)).sort().join('') : null,
       awakeUntil:number(v.tactics?.awake_ms), weak, pressure, cost:number(u.cost)||100, lock,
       support:1+(number(u.support_attack_bonus_bps)??2000)/10000,
@@ -2300,7 +2517,7 @@
     else site.fetch=wrapped;
   }
   try { attachObserver(); } catch { /* Works from the controls alone. */ }
-  try { if(!practice)watchAstraLive(site); } catch { /* DOM fallback */ }
+  try { if(practice)watchAstraPractice(site);else watchAstraLive(site); } catch { /* DOM fallback */ }
   // Controls are rediscovered after every render. Labels are only a fallback
   // within the arena, never a global text search across the page.
   const $ = (root, selector) => root?.querySelector(selector);
@@ -2462,7 +2679,8 @@
     const left=Math.min(45000,g.until-clock());
     if (left<=0) return;
     if (g.ult) waitFor('ult',left);
-    else waitFor('cards',left);
+    else if(ranks.includes(g.rank))waitFor('verify-'+g.rank,Math.min(left,2000));
+    else for(const r of ranks)waitFor('verify-'+r,Math.min(left,2000));
     for (const r of stockRanks) if (g.holds?.[r]) committed[r]=g.holds[r];
     nextAction=Math.max(nextAction,clock()+800);
   }
@@ -2618,6 +2836,7 @@
   function guardTarget(view,previous=view?.guarding) {
     if (practice) return previous;
     if(team?.active())return team.target(view);
+    if(view?.invasion)return false;
     if (!smartDefense || !view?.home || view.shield==null) return previous;
     if (view.shield<=view.guardAt) return true;
     if (view.shield>=view.strikeAt) return false;
@@ -2628,7 +2847,13 @@
     return /^Вы в защите$/i.test(value)?'defend':/^Вы в атаке$/i.test(value)?'attack':'';
   }
   function pvpView(root,live) {
-    const d=root.dataset, label=positionSide(root), side=live?.side||label;
+    const d=root.dataset, label=positionSide(root);
+    const known=live || (state?.id===activeID(root)?state:null);
+    const domInvasion=!known && !practice && d.duel==='true' && d.spectator!=='true' &&
+      (root.hasAttribute('data-invasion') || d.defenderClubId==='0' && d.attackerClubId>0 &&
+        /^Монстры лабиринта(?:\s|$)/i.test($(root,'[data-home="defend"]')?.title||''));
+    const invasion=d.siege==='pair' && (known?.invasion || (domInvasion?{}:null)) || null;
+    const side=invasion?'attack':live?.side||label;
     const siege=d.siege, pair=siege==='pair', single=siege==='single';
     const guarding=d.guarding==='true', home=pair || (single && side==='defend');
     const bar=team=>$(root,'[data-home="'+team+'"]');
@@ -2645,7 +2870,7 @@
     const mismatch=home && $(root,'[data-intent="'+intent+'"]')?.getAttribute('aria-pressed')!=='true';
     const fault=d.duel!=='true' || live?.duel===false || !['classic','pair','single'].includes(siege) ||
       (live?.crystal!=null && !!live.crystal!==(pair||single)) ? 'Жду подтверждения формата PvP' :
-      !['attack','defend'].includes(side) || (label && label!==side) || (live ? live.joined!==true : !label) ?
+      !['attack','defend'].includes(side) || (label && label!==side && !invasion) || (live ? live.joined!==true : !label) ?
       'Вступите в PvP и дождитесь подтверждения стороны' :
       (guarding && !home) || mismatch ? 'Проверяю выбор удара или щита' : '';
     let shield=null;
@@ -2659,7 +2884,7 @@
       }
     }
     const shieldMax=live?.shieldMax||trainingShieldMax;
-    return {side,siege,home,guarding,ended,fault,attackHP:a,defendHP:b,
+    return {side,siege,invasion,home,guarding,ended,fault,attackHP:a,defendHP:b,
       attackMax:live?.attackMaxHP??(pair && live?.attackHP!=null?live.maxHP:null)??max('attack'),defendMax:live?.maxHP??max('defend'),
       shield,shieldMax,estimated:!live?.shieldMax,guardAt:Math.floor(shieldMax/10),strikeAt:Math.ceil(3*shieldMax/5),
       lead:lead==null?null:side==='defend'?-lead:lead};
@@ -2708,7 +2933,7 @@
       d.spectator!=='true' && !live?.spectator && (!live || !d.battleMode || live.mode===d.battleMode));
     const left=live?.end ? (live.end-at)/1000 : seconds;
     const duration=live?.duration>0 ? live.duration/1000 : 600;
-    const mine=practice?readCount(text($(root,'[data-range-total]'))):live?.damage ?? (pvp || guarding?null:readCount(text($(root,'[data-contribution]'))));
+    const mine=practice?readCount(text($(root,'[data-range-total]'))):live?.damage ?? (pvp && !view?.invasion || guarding?null:readCount(text($(root,'[data-contribution]'))));
     const ownCount=live?.actionCount ?? readCount(text($(root,'[data-actions]')));
     const terminal=['cancelled','finished','settling','ended'].includes(phase) ||
       ['finished','cancelled','settling'].includes(live?.phase) ||
@@ -2776,7 +3001,13 @@
         if(series.collected!=null)series.first=series.used[0]||'';
       }
     }
-    const rankDelay=guarding && series ? 0 : current?.rankDelay || (quick?2000:0);
+    const rulesText=text($(root,'[data-rule-times]'));
+    const ms=match=>match?Math.round(Number(match[1].replace(',','.'))*1000):0;
+    const printedRank=ms(rulesText.match(/Повторный удар[^.]*?через\s+([\d,.]+)\s*с/i));
+    const printedShield=ms(rulesText.match(/После щита\s+([\d,.]+)\s*с/i));
+    const hitCooldown=current?.cooldown||ms(rulesText.match(/Откат\s+([\d,.]+)\s*с/i))||1000;
+    const shieldCooldown=current?.shieldCooldown||printedShield||hitCooldown;
+    const rankDelay=guarding ? 0 : current?.rankDelay || printedRank || (quick?2000:0);
     for (const r of stockRanks) {
       if (quick) {
         const label=text($(root,'[data-war-rank="'+r+'"] small'));
@@ -2784,9 +3015,9 @@
         if (qty) quickStock[r]=readCount(qty[1]);
       }
       rankWait[r]=Math.max(0,(blockedUntil['rank-'+r]||0)-time,(current?.rankReady?.[r]||0)-at);
-      cooling[r]=(!(guarding && series) && (blocked('rank-'+r) || current?.rankReady[r]>at)) ||
+      cooling[r]=blocked('verify-'+r) || (!guarding && (blocked('rank-'+r) || current?.rankReady?.[r]>at ||
         !!$(root,'[data-rank-wait][data-rank-pick="'+r+'"]') ||
-        new RegExp('^'+r+'\\s*·\\s*[\\d,.]+\\s*с','i').test(text($(root,'[data-supply]')));
+        new RegExp('^'+r+'\\s*·\\s*[\\d,.]+\\s*с','i').test(text($(root,'[data-supply]')))));
       // The range recycles cards. Track Astra's training budget separately from real inventory.
       reported[r]=spent[r]=practice?(committed[r]?.floor??0):(current?.spent[r] ?? null);
       if (quick && r==='b' && spent.b==null && current?.budgetB!=null) spent.b=current.budgetB;
@@ -2840,7 +3071,7 @@
       time<retryUlt.until && time>=retryUlt.at && charge===100 && enabled(energy);
     const rejected=alertVisible && !retrying;
     const ultDelay=rejected?'Отказ':/^(Команда|Союзник|Ранг|Личный|Проверка)$/.test(caption)?caption:'';
-    const castMs=(guarding?current?.guardCast:current?.cast)??2400;
+    const castMs=(guarding?current?.guardCast:current?.cast)??(ms(text($(root,'[data-rank-help]')).match(/Подготовка\s+([\d,.]+)\s*с/i))||2400);
     const canUlt=!!energy && !rejected && slotsAgree && !blocked('ult') && current?.ultAllowed!==false &&
       (left==null || left>castMs/1000+.45) &&
       (!current?.ultReady || at>=current.ultReady) && (!lastUlt || time-lastUlt>=3000);
@@ -2863,7 +3094,7 @@
     const s={practice,coreRate,parryNow,shownWard,time,at,ident,phase,safety,terminal,ready:ready&&!sending,sending,badConnection,charge,slots,stock,spent,reported,open,mine,ownCount,
       inReach:pvp && !guarding && view.siege==='pair' && d.front==='city' ? fieldRange?.() : undefined,
       ultRejected:alertVisible,
-      quick,quickStock,rankDelay,cooling,rankWait,noHero,pvp,side:view?.side,view,guarding,guardSpend,castMs,lead:view?.lead,
+      quick,quickStock,hitCooldown,shieldCooldown,rankDelay,cooling,rankWait,noHero,pvp,side:view?.side,view,guarding,guardSpend,castMs,lead:view?.lead,
       exactHand,seriesVisible,handOnly:blocked('handOnly') || !!series && blocked('batch'),teamLeft,browsing,series,
       personalCooldown:d.actionReady==='false' && /^Откат\s/i.test(readyText),
       hp,maxHP,left,duration,weak,weakFactor,canUlt,ultDelay,ultReady:!rejected && laneFree && enabled(energy) && charge>=100,
@@ -2872,8 +3103,8 @@
       beamReady:!noHero && enabled(basic),beam:noHero?0:(guarding?current?.shieldPower:current?.beam)||240,
       multiplier:guarding?1:pressure*(current && at<buffUntil?current.support:1),
       power:(guarding?current?.guardPower:current?.power)||defaultPower,
-      maxBatch:current?.maxBatch??bounded($(root,'[data-batch-quantity]')?.max,1,3,3),interval:Math.max((current?.cooldown??1000)/1000,cadence)};
-    if (current?.cardsAllowed===false || blocked('cards')) { s.batch=false;s.hand=[];s.exactHand=[];if(series)series.ready=false; }
+      maxBatch:current?.maxBatch??bounded($(root,'[data-batch-quantity]')?.max,1,3,3),interval:Math.max((guarding?shieldCooldown:hitCooldown)/1000,cadence)};
+    if (current?.cardsAllowed===false) { s.batch=false;s.hand=[];s.exactHand=[];if(series)series.ready=false; }
     if(running && issued>=5 && lastShot)s.measuredInterval=s.interval;
     if (running && !safety && (!history.length || time-history.at(-1).at>=800)) {
       if (history.length && (time-history.at(-1).at>4000 ||
@@ -3099,13 +3330,14 @@
     } else control.click();
   }
   function recordAction(s,move) {
+    team?.spent(s);
     const now=clock(), previous={...committed}, priorUsed=inventoryCheck && {...inventoryCheck.used};
     const priorRanks={};
     for (const r of stockRanks) {
       const n=move.kind==='ultimate'?move.combo.split(r).length-1:move.rank===r?move.count:0;
       if (!n) continue;
       priorRanks[r]=blockedUntil['rank-'+r]||0;
-      if (s.rankDelay) waitFor('rank-'+r,s.rankDelay+(move.kind==='ultimate'?s.castMs:0));
+      if (s.rankDelay) waitFor('rank-'+r,(r==='b'?2000:s.rankDelay)+(move.kind==='ultimate'?s.castMs:0));
       if (s.open[r]!=null && inventoryCheck) {
         inventoryCheck.used[r]=inventoryCheck.counts[r]-s.open[r]+n;
         rememberStock();
@@ -3116,10 +3348,10 @@
         cap:practice || known==null ? null : Math.max(0,known-n)};
     }
     if (move.kind!=='beam') lifecycle?.checkpoint({until:now+(move.kind==='ultimate'?45000:15000),
-      ult:move.kind==='ultimate',holds:committed});
+      ult:move.kind==='ultimate',rank:move.rank,holds:committed});
     pending={...move,banked:!!s.series?.rank,time:now,previous,priorUsed,castMs:s.castMs,countBefore:s.ownCount,readyBefore:s.current?.ready,
       chargeBefore:s.charge,priorRanks,priorAlert:s.ultRejected,guarding:s.guarding};
-    nextAction=now+Math.max(300,s.current?.cooldown??1000);
+    nextAction=now+Math.max(300,s.guarding && move.kind!=='ultimate'?s.shieldCooldown:s.hitCooldown);
     issued++;
     lastMove=(s.guarding?'Щит · ':'')+move.reason;
     records?.intent(mode,move,s,pending.time,cfg,blockedUntil);
@@ -3246,7 +3478,7 @@
           cadence=0.75*cadence+0.25*(p.time-lastShot)/1000;
         lastShot=p.time;
       }
-      if (!p.outcome || p.outcome==='unknown') records?.outcome(p.time,'counters');
+      if (!p.outcome || p.outcome==='unknown') records?.outcome(p.time,'counters',{ownCount:s.ownCount,mine:s.mine,guarding:p.guarding});
       if (p.kind==='card' && countMoved && s.current) lifecycle?.checkpoint(null);
       pending=null;
       return false;
@@ -3257,8 +3489,9 @@
         waitFor('ult',Math.max(8500,45000-age));
         fallback='Исход ульты неизвестен · продолжаю без повторного запуска';
       } else if (p.kind==='card') {
-        waitFor('cards',15000);
-        fallback='Расход не подтверждён · временно SSS';
+        // Retain the committed cost until reconciled. Other ranks stay playable.
+        waitFor('verify-'+p.rank,2000);
+        fallback='Проверяю расход '+p.rank.toUpperCase()+' · другие ранги доступны';
       } else {
         fallback='SSS без подтверждения · продолжаю после проверки готовности';
         waitFor('beamNote',2500);
@@ -3292,6 +3525,7 @@
   }
   function start(resume=false) {
     const root=arena(), id=activeID(root);
+    if (practice && root?.dataset.astraMeasuring==='true') {note='Идёт замер тренировки';return;}
     if (!root || !id || !saveOptions()) return;
     if (running || starting || checking) return;
     const s=read(root);
@@ -3325,7 +3559,7 @@
       running=true;
       journal?.fromDOM(fresh);
       const selected=effective(fresh,cfg);
-      const context=fresh.pvp?'PvP '+fresh.side+' · '+fresh.view.siege+' · '+(fresh.guarding?'Щит':'Удар')+' · ':'';
+      const context=fresh.view?.invasion?'Вторжение · '+(fresh.guarding?'Щит':'Удар')+' · ':fresh.pvp?'PvP '+fresh.side+' · '+fresh.view.siege+' · '+(fresh.guarding?'Щит':'Удар')+' · ':'';
       journal?.mark(mode,'start',{combo:selected.ult?selected.combo:'',reason:context+(resume?'Автостарт · ':'')+(selected.ult?'Ульта '+selected.combo.toUpperCase():'Без ульты')});
       history=[];
       cadence=1.25;
@@ -3366,7 +3600,8 @@
     if(takeoverRank && (s.series.rank!==takeoverRank || !cfg.siteSeries || !cfg.batch)){
       takeoverRank=lastAward='';
     }
-    const site=!takeoverRank && siteControls(s,cfg) && !(s.pvp && guardTarget(s.view) && !s.guardSpend);
+    const routeSeries=team?.active() && s.view?.siege==='pair' && (team.level()>=2 ? !s.guarding || !team.target(s.view) : s.guarding);
+    const site=!routeSeries && !takeoverRank && siteControls(s,cfg) && !(s.pvp && guardTarget(s.view) && !s.guardSpend);
     if(site===s.series.automatic)return false;
     if(!s.sending && !anyModal() && !document.hidden){
       const toggle=$(root,site?'button[data-strike-size="3"]':'button[data-strike-size="1"]');
@@ -3391,6 +3626,7 @@
     if (s.terminal) return stop('Бой завершён');
     if (!s.ident) return pauseFor('Жду данных арены');
     if (fight!==s.ident) return stop('Арена сменилась');
+    if (!s.safety && s.view?.invasion && fightRole==='defend' && s.current?.joined)fightRole=s.side;
     if (!s.safety && fightRole!==(s.pvp?s.side:'pve')) return stop('Сменилась сторона боя');
     if (lifecycle && !lifecycle.valid(root,s)) return stop('Сменилась вкладка или учётная запись',true);
     if (s.safety) {
@@ -3494,7 +3730,8 @@
         }
       }
     }else lastAward='';
-    const move=decide(s,mode,cfg);
+    const light=s.guarding && team?.active() && team.level()===1;
+    const move=light?decide({...s,maxBatch:1,series:{used:[]},canUlt:false},mode,cfg):decide(s,mode,cfg);
     if(s.quick && s.charge>=100 && s.canUlt && !s.guarding && cfg.quickCombo!=='off'){
       const why=ultShortage(s,effective(s,cfg));
       if(why && why!==lastSupplyNotice && s.time>=nextSupplyNotice){
@@ -3760,7 +3997,7 @@
     $(ui,'[data-pvp]').hidden=!s.pvp;
     if (s.pvp) {
       const side=s.side==='attack'?'Атака':s.side==='defend'?'Защита':'Ожидание';
-      setText('[data-side]','PvP · '+side+' · '+(s.guarding?'Щит':'Удар'));
+      setText('[data-side]',(s.view.invasion?'Вторжение · ':'PvP · '+side+' · ')+(s.guarding?'Щит':'Удар'));
       $(ui,'[data-defense]').hidden=!s.view.home;
       $(ui,'[data-guard-spend]').checked=prefs.spend===true;
       const {shield,shieldMax,estimated,guardAt,strikeAt}=s.view;
@@ -3775,9 +4012,9 @@
         s.current?.blocked!=null?'Поглощено мной '+fmt(s.current.blocked):'',
         s.charge>=100 && !fitsBBB(s,effective(s,cfg).combo)?'BBB · мало места в щите':''];
       setText('[data-shield]',[value,...extra].filter(Boolean).join(' · '));
-      setText('[data-thresholds]',!practice && smartDefense && !(typeof team!=='undefined' && team?.active())?'Щит ≤ '+fmt(guardAt)+' (10%) · Удар ≥ '+fmt(strikeAt)+' (60%)':'');
+      setText('[data-thresholds]',s.view?.invasion?'Вторжение · прогноз по ударам монстров':!practice && smartDefense && !(typeof team!=='undefined' && team?.active())?'Щит ≤ '+fmt(guardAt)+' (10%) · Удар ≥ '+fmt(strikeAt)+' (60%)':'');
       const pair=s.view.siege==='pair';
-      setText('[data-balance]',s.lead==null?'':(s.lead===0?'Равенство в пользу защиты':
+      setText('[data-balance]',s.view.invasion?'HP кристалла '+fmt(s.view.attackHP)+' · HP монстров '+fmt(s.view.defendHP):s.lead==null?'':(s.lead===0?'Равенство в пользу защиты':
         (s.lead>0?'Впереди на ':'Отстаём на ')+fmt(Math.abs(s.lead))+(pair?' HP':''))+
         (pair && s.view.attackMax && s.view.defendMax?' · Макс. HP атаки / защиты '+fmt(s.view.attackMax)+' / '+fmt(s.view.defendMax):''));
     }
@@ -4042,7 +4279,7 @@
       '<div class="checks"><label data-legacy><input type="checkbox" data-opt="refill">Подбирать и заменять слоты ульты</label>'+
       '<label data-for="pace max"><input type="checkbox" data-opt="batch">Серии до трёх карт</label>'+
       '<label data-site-series hidden>Серии ×3 <select data-opt="siteSeries"><option value="true">Авто сайта</option><option value="false">Автобой Астры</option></select></label>'+
-      '<label data-for="max"><input type="checkbox" data-opt="weakFirst">Сначала ранг со слабостью</label></div>'+
+      '<label data-for="max"><input type="checkbox" data-opt="weakFirst">При равном уроне выбрать слабость</label></div>'+
       '<label class="line margin" data-for="pace">Запас времени, сек.<input type="number" data-opt="margin" min="0" max="90" required></label>'+
       '<label class="line margin" data-personal-goal hidden>Мин. урон в секунду<input type="number" data-opt="minDps" min="0" max="99999" step="1" placeholder="0" inputmode="numeric"></label>'+
       '<small data-personal-hint hidden></small>'+
