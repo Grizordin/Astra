@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AnimeSSS — Астра · Автобой PvE
 // @namespace    https://animesss.tv/
-// @version      1.12.0
+// @version      1.12.1
 // @description  Автобой PvE и PvP. В командном бою передаёт роль и темп через Cloudflare. При первом входе на каждой версии отправляет в Discord ник, клуб, сайт, версию, IP, страну и User-Agent. Журнал и счёт PvP уходят в Cloudflare после боя.
 // @homepageURL  https://github.com/Grizordin/Astra
 // @supportURL   https://github.com/Grizordin/Astra/issues
@@ -405,7 +405,9 @@
     }
     function receiptAmount(){
       const receipt=document.querySelector('#asCastleSiege [data-receipt-text]')?.textContent||'';
-      const match=receipt.match(/^Сервер подтвердил:\s*(?:(?:Удар|Дракон клуба|Луч пробуждения)\s*·\s*)?([\d\s]+)\s+урона(?:\s|$)/i);
+      const match=receipt.match(/^Сервер подтвердил:\s*(?:(?:Удар|Дракон клуба|Луч пробуждения)\s*·\s*)?([\d\s]+)\s+урона(?:\s|$)/i)
+        || receipt.match(/^Сервер подтвердил:\s*За преимущество\s*\+([\d\s]+)·/i)
+        || (!/щит поглотил|пробивание/i.test(receipt) && receipt.match(/^Сервер подтвердил:\s*Кристалл\s*[−-]\s*([\d\s]+)\s*HP\b/i));
       return match?nn(match[1].replace(/\s/g,'')):null;
     }
     // Track personal counters separately from server events. Never derive card
@@ -593,14 +595,15 @@
       const s=h.session, history=readRows(h);
       const seen=history.filter(r=>r.screen);
       if(!seen.length && !history.some(r=>r.rollup))return;
-      const real=history.filter(r=>r.kind==='hit'||r.kind==='ultimate');
+      const action=r=>['hit','ultimate','shield'].includes(r.kind);
+      const real=history.filter(action);
       const count=real.length, damage=real.reduce((n,r)=>n+(r.damage||0),0);
       const filled=new Set();
       const baseCount=h.baseline?.count??0,baseDamage=h.baseline?.damage??0;
-      if(s.actionCount>count+baseCount && s.damage>damage+baseDamage && real.every(r=>r.damage!=null)){
+      if(s.actionCount>count+baseCount && s.damage>damage+baseDamage && real.every(r=>r.kind==='shield'||r.damage!=null)){
         let n=baseCount,dmg=baseDamage;
         for(const r of history){
-          if(r.kind==='hit'||r.kind==='ultimate'){n++;dmg+=r.damage;continue;}
+          if(action(r)){n++;dmg+=r.damage||0;continue;}
           const a=r.screen;
           if(!a || a.n<=n || a.dmg<dmg)continue;
           if(a.confirmed && a.n===n+1 && a.dmg===dmg+a.amount)filled.add(r.id);
@@ -751,7 +754,11 @@
         if(!battle || root?.dataset.mode==='preview' || typeof config?.frame!=='function')
           return Reflect.apply(original,this,arguments);
         if(typeof config.scene?.inReach==='function')fieldRange=()=>{
-          try{return config.scene.inReach()===true;}catch{return null;}
+          try{
+            if(!root.isConnected || battle!==activeID(arena()))return null;
+            const value=config.scene.inReach();
+            return typeof value==='boolean'?value:null;
+          }catch{return null;}
         };
         let shared=null, viewer={}, ownRev=0, delay=0, rankReady={}, check;
         // The new arena can omit spent_b. Start a local budget only from a confirmed
@@ -920,7 +927,7 @@
                 budgetB=Math.max(reservation.before,confirmedB);
               }
               if(meta?.issuedAt){
-                statusOfRequest(meta,refused?'refused':'unknown');
+                statusOfRequest(meta,refused?'refused':'unknown',e,action==='battle_receipt' && refused);
             journal.outcome(meta.issuedAt,refused?(action==='battle_receipt'?'missing':e?.rankCooldown?'cooldown':'refused'):'disconnected',e);
               }
               if(e?.rankCooldown){clocks(e.rankCooldown);emit(int(e.rankCooldown.server_time_ms));}
@@ -1699,12 +1706,13 @@
   }
   // Compare time to victory, then the remaining HP at the deadline.
   // The light and reinforced rates are provisional until measured on the range.
-  function racePlan({hp,enemy,left,incoming,out,shield=0,total=1,oldLoss=0,oldWard=0,pulses,urgent=0}){
+  const raidSingle=706; // Battle 106: 45,900 from 65 individual cards before the interruption.
+  function racePlan({hp,enemy,left,incoming,out,shield=0,total=1,oldLoss=0,oldWard=0,urgent=0,defender=false}){
     if(!(hp>0 && enemy>0 && left>0))return null;
     const n=Math.min(100,total),full=Math.max(0,out+oldLoss),hit=incoming+oldWard;
     const credit=Math.min(shield,hit*2);
     const baseTime=full?enemy/full:Infinity;
-    const lossAt=t=>pulses?pulses(t):Math.max(0,t*hit-credit);
+    const lossAt=t=>Math.max(0,t*hit-credit);
     const horizon=Math.min(left,baseTime);
     const gap=lossAt(horizon)-hp+Math.max(0,enemy-full*horizon)+1;
     const danger=urgent>0 || hit>0 && hp+credit<=hit*5 && baseTime>1;
@@ -1715,7 +1723,7 @@
       const residual=hp-Math.max(0,lossAt(time)-ward*time);
       const margin=residual-Math.max(0,enemy-dps*time);
       const alive=residual>0 && (!urgent || count>=urgent || eta<1);
-      const win=alive && (eta<=left || margin>0);
+      const win=alive && (eta<=left || margin>0 || defender && margin===0);
       const score=win?(eta<=left?1e9-time*1000:1e8)-loss*.001-count*.0001:
         (alive?0:-1e7)+Math.max(-9999999,Math.min(9999999,margin));
       if(!best || score>best.score)best={score,count,level,loss,ward,eta,win,margin};
@@ -1731,32 +1739,77 @@
     }
     return best;
   }
+  // Card hits contributed ~60% of attack damage in battle 106. Remove the
+  // portion of pressure already in the measured window before forecasting.
+  function raidETA(enemy,out,at,prior,loss){
+    const {start,pressure=[],sampleStart=at}=prior;
+    const factor=t=>{
+      let f=1;
+      for(const p of pressure)if(t>=start+p.after)f=p.factor;
+      return 1+.6*(f-1);
+    };
+    const cuts=pressure.map(p=>start+p.after).filter(Number.isFinite);
+    let from=sampleStart,area=0;
+    for(const end of [...cuts.filter(t=>t>from && t<at),at]){
+      area+=(end-from)*factor(from);from=end;
+    }
+    const baseline=out/(area>0?area/(at-sampleStart):factor(at));
+    let t=at;
+    for(const end of [...cuts.filter(x=>x>at),Infinity]){
+      const dps=Math.max(0,baseline*factor(t)-loss);
+      if(dps && enemy<=dps*(end-t)/1000)return (t-at)/1000+enemy/dps;
+      if(!Number.isFinite(end))return Infinity;
+      enemy-=dps*(end-t)/1000;t=end;
+    }
+  }
   function invasionPlan(v,at,left,out,total,previous,history={},prior={}){
     const i=v.invasion,hp=v.attackHP,enemy=v.defendHP;
     if(!(hp>0 && enemy>0 && left>0 && i.interval>0 && i.power>0))return null;
     const next=i.next>0?i.next:at+i.interval;
     const skip=Math.max(0,Math.ceil((at-next)/i.interval));
     const pulse=Math.max(1,i.pulse||1)+skip;
-    const normal=history.normal||i.power,boss=history.boss||normal;
+    const normal=history.normal||i.power,boss=history.boss||(i.boss?i.power:normal);
     const power=skip?(pulse%6===0?boss:normal):i.power;
     const seconds=Math.max(.1,(next+skip*i.interval-at)/1000);
-    const pulses=t=>{
-      const n=Math.max(0,1+Math.floor((1000*t+at-next)/i.interval)-skip);
-      if(!n)return 0;
-      const extra=Math.floor((pulse+n-1)/6)-Math.floor(pulse/6);
-      return power-Math.min(power,v.shield||0)+(n-1-extra)*normal+extra*boss;
-    };
     const rate=(5*normal+boss)*1000/i.interval/6;
-    const urgent=seconds<=5 && seconds<=left && power>=hp+(v.shield||0) && enemy>out*seconds?
-      Math.min(total,Math.ceil((power-hp+1-(v.shield||0))/9792)):0;
-    const plan=racePlan({hp,enemy,left,incoming:rate,out,total,pulses,urgent,oldLoss:prior.loss||0});
-    plan.urgent=urgent;
-    if(urgent && plan.count<urgent)Object.assign(plan,{count:urgent,level:4,loss:urgent*1021,ward:urgent*674});
+    const cap=Math.min((prior.pool??total)*raidSingle,v.estimated?Infinity:v.shieldMax||Infinity);
+    let loss=0,eta,regular=0,heavy=0,goal=0,shortfall=0;
+    // Only charge for additional protection. The observed DPS already includes
+    // time lost to shields in the last sample. Keep a 20k reserve where possible.
+    for(let pass=0;pass<5;pass++){
+      eta=raidETA(enemy,out,at,prior,loss);
+      const horizon=Math.min(left,eta);
+      const n=Math.max(0,1+Math.floor((1000*horizon+at-next)/i.interval)-skip);
+      const bosses=n?Math.floor((pulse+n-1)/6)-Math.floor(pulse/6)+Number(skip?pulse%6===0:!!i.boss):0;
+      const plain=n-bosses;
+      const incoming=n?power+(n-1)*normal+(bosses-+(skip?pulse%6===0:!!i.boss))*(boss-normal):0;
+      const need=Math.max(0,incoming-hp+Math.min(20000,hp));
+      // Prefer the boss, spread the remainder over regular pulses. For the last
+      // few waves redistribute any shortfall before it becomes lethal.
+      const cycle=need*6/Math.max(1,n);
+      const maxBoss=Math.min(cap,boss),maxNormal=Math.min(cap,normal);
+      heavy=bosses?Math.min(maxBoss,boss*(cycle>boss*.8 ? .8 : .6),need/bosses):0;
+      regular=plain?Math.min(maxNormal,Math.max(0,need-heavy*bosses)/plain):0;
+      if(bosses)heavy=Math.min(maxBoss,Math.max(heavy,(need-regular*plain)/bosses));
+      goal=n?Math.ceil(Math.min(power,i.boss?heavy:regular)):0;
+      shortfall=Math.max(0,need-heavy*bosses-regular*plain);
+      const extra=Math.max(0,(need-shortfall)/Math.max(1,horizon)-(prior.absorbed||0));
+      const nextLoss=Math.min(out*.25,extra*(1+600/raidSingle));
+      if(Math.abs(nextLoss-loss)<1 || pass===4)break;
+      loss=nextLoss;
+    }
+    const urgent=i.next>at && seconds<=5 && seconds<=left && power>=hp+(v.shield||0) && enemy>out*seconds?
+      Math.min(total,Math.ceil((power-hp+1-(v.shield||0))/raidSingle)):0;
+    if(skip || !(i.next>at) || seconds>left || seconds>eta)goal=0;
+    if(urgent)goal=Math.max(goal,power-hp+1);
+    const count=Math.min(total,Math.max(urgent,Math.ceil(Math.max(0,goal-(v.shield||0))/raidSingle)));
+    const plan={count,goal,regular,heavy,shortfall:Math.round(shortfall),level:urgent?4:count?1:0,loss,ward:0,eta,urgent,pulse:i.next};
     return [plan.count,Math.round(rate),Math.round(out),Math.ceil(hp/rate),Math.ceil(Math.min(left,plan.eta)),plan];
   }
   function shieldAction(s,level,now,lastLight){
     if(!level || !s.view?.home || s.view.shield==null ||
        (!s.view.estimated && s.view.shield>=s.view.shieldMax))return false;
+    if(s.view.invasion && (s.series?.rank || s.charge>=100 && s.canUlt))return false;
     const charged=s.charge>=100 && s.canUlt && s.laneFree && !s.ultDelay;
     if(charged)return level>=3 && s.guardSpend && (s.view.estimated ||
       s.view.shieldMax-s.view.shield>=(s.current?.guardUlt?.b||9792));
@@ -1765,9 +1818,24 @@
     if(level!==1 || now-lastLight<10000 || !s.hand?.length)return false;
     return s.hand.every(r=>s.rankWait?.[r]>200);
   }
+  // Use the same inventory, personal limits and exact-hand checks as an ordinary
+  // single. Attack cooldowns do not block a shield. Verification locks still do.
+  function raidMove(s){
+    const power=s.current?.guardPower || (s.guarding?s.power:defaultPower);
+    const one={...s,guarding:true,canUlt:false,maxBatch:1,series:s.series?{used:[]}:null,
+      power,weak:null,multiplier:1,beam:s.current?.shieldPower||170,
+      cooling:Object.fromEntries(ranks.map(r=>[r,blocked('verify-'+r)]))};
+    const resting=s.hand.filter(r=>s.rankWait?.[r]>200);
+    if(resting.length && s.guardSpend){
+      const trial=decide({...one,cooling:Object.fromEntries(ranks.map(r=>[r,one.cooling[r] || !resting.includes(r)]))},mode,cfg);
+      if(trial.kind==='card')return trial;
+    }
+    return decide(one,mode,cfg);
+  }
   function astraTeam(){
+    let rejectedPulse=0,allocation=false,lastPower=0,reconnectAt=0,caps=false,canPlayAt=0,planAt=0,queueAt=0,planCandidate='',candidateAt=0;
     let previousStrategy='',lastFailure='',assignedAt=0,storage='',firstJoin=0,socket=null,key='',member='',next=0,until=0,attempt=0,view=null,role=null,last='',sentAt=0,sample=null;
-    let history={bosses:{}},plan=null,lastLight=-Infinity;
+    let history={bosses:{}},plan=null,lastLight=-Infinity,lastPulse=0;
     let forecast=null,status='',series=[],local=0,decision=0,latest=null;
     const connected=()=>socket?.readyState===1;
     document.addEventListener('visibilitychange',()=>{
@@ -1778,19 +1846,42 @@
     function close(reset=true){
       const old=socket;socket=null;
       if(old)try{old.close()}catch{}
-      if(reset){history={bosses:{}};plan=null;lastLight=-Infinity;key='';assignedAt=0;role=null;latest=null;next=until=attempt=0;local=0;forecast=null;series=[];sample=null;decision=0;status=''}
+      if(reset){planAt=canPlayAt=queueAt=candidateAt=0;planCandidate=previousStrategy='';history={bosses:{}};plan=null;lastLight=-Infinity;lastPulse=rejectedPulse=0;key='';assignedAt=0;role=null;latest=null;next=until=attempt=0;local=0;forecast=null;series=[];sample=null;decision=0;status=''}
     }
     function level(){
       if(!latest || !role?.[2])return 0;
       const now=Date.now(),fresh=connected() && now-assignedAt<15500;
       if(latest.s.view.invasion && !fresh)return 0;
       const count=fresh?role[4]:local;
-      if(role[2]>count)return 0;
-      if(latest.s.view.siege!=='pair')return 4;
+      const s=latest.s;
+      if(s.view.invasion){
+        const i=s.view.invasion,remaining=i.next-s.at;
+        if(!(remaining>0 && remaining<=Math.min(5000,s.view.shieldDuration??18000,s.left*1000)) ||
+           s.view.shield==null || !(i.power>0) || s.view.shield>=i.power)return 0;
+        const lethal=i.power>=s.view.attackHP+s.view.shield;
+        if(rejectedPulse===i.next)return 0;
+        if(role[6]===1)return role[2]<=count?4:0;
+        if(!forecast || now-forecast[0]>6500 || plan?.pulse!==i.next)return 0;
+        if(!lethal && (lastPulse===i.next || remaining>3000))return 0;
+        if(allocation && role.length===12){
+          if(lethal && role[9]!==i.pulse && count)return role[2]<=Math.min(count,plan.urgent)?4:0;
+          if(role[9]!==i.pulse || !role[10] || s.view.shield>=role[11])return 0;
+          return lethal?4:1;
+        }
+        if(!count || s.view.shield>=plan.goal)return 0;
+        if(lethal)return role[2]<=count?4:0;
+        const pool=role[8]??role[3];
+        if(!s.guardSpend || !pool || role[2]>pool)return 0;
+        const slots=Math.min(pool,count,plan.count);
+        const offset=slots*Math.max(0,(i.pulse||1)-1)%pool;
+        return (role[2]-1+pool-offset)%pool<slots?1:0;
+      }
+      if(!count || role[2]>count)return 0;
+      if(fresh && role[6]===1)return 4;
+      if(s.view.siege!=='pair')return 4;
       if(!forecast || now-forecast[0]>6500)return 0;
-      // An explicit all-defence order can include every member.
       if(role[2]<=plan?.urgent)return 4;
-      if(count>1 && count===role[3] && count>local && fresh)return 4;
+      if(!caps && count>1 && count===role[3] && count>local && fresh)return 4;
       return role[2]<=local ? plan?.level||0 : count>local && fresh ? 1 : 0;
     }
     function target(v){
@@ -1798,6 +1889,12 @@
       if(!l)return false;
       const s=latest.s;
       if(v.siege!=='pair')return true;
+      if(v.invasion){
+        if(s.series?.rank || s.charge>=100 && cfg.ult)return false;
+        if(!v.estimated && v.shield>=v.shieldMax)return false;
+        const move=raidMove(s);
+        return move.kind==='card' || l===4 && move.kind==='beam';
+      }
       const options=effective(s,cfg);
       const canUlt=s.canUlt && options.ult && s.charge>=100 && canAffordUlt(s,options);
       const series=s.series?.rank;
@@ -1809,13 +1906,15 @@
       const v=s.view,side=s.side==='attack', hp=side?v.attackHP:v.defendHP,enemy=side?v.defendHP:v.attackHP;
       const total=role?.[3]||1, k=role?.[4]??1;
       rememberPulse(history,v.invasion);
-      if(now-decision<2000||!hp||(!v.invasion && (v.shield==null||!v.shieldMax)))return;
+      const changedWave=v.invasion && v.invasion.next!==plan?.pulse;
+      const critical=v.invasion?.next>s.at && v.invasion.next-s.at<=5000 && v.invasion.power>=hp+(v.shield||0);
+      if((now-decision<2000 && !(changedWave && now-decision>=500) && !(critical && !plan?.urgent && now-decision>=250))||!hp||(!v.invasion && (v.shield==null||!v.shieldMax)))return;
       decision=now;
-      series.push({now,hp,enemy,shield:v.shield,guard:s.guarding,blocked:s.current?.blocked});
-      series=series.filter(x=>now-x.now<=12000);
+      series.push({now,at:s.at,next:v.invasion?.next,power:v.invasion?.power,hp,enemy,shield:v.shield,guard:s.guarding,blocked:s.current?.blocked});
+      series=series.filter(x=>now-x.now<=(v.invasion?30000:16000));
       const old=series[0],dt=(now-old.now)/1000;
-      if(dt<4)return;
-      const incoming=Math.max(0,(old.hp-hp)/dt),out=enemy?Math.max(0,(old.enemy-enemy)/dt):0;
+      if(dt<4 && !(v.invasion && v.invasion.power>=hp+(v.shield||0)))return;
+      const incoming=dt?Math.max(0,(old.hp-hp)/dt):0,out=enemy && dt?Math.max(0,(old.enemy-enemy)/dt):0;
       if(v.siege!=='pair'){
         local=incoming>0 && v.shield<=v.guardAt?Math.min(total,k+1):v.shield>=v.strikeAt?0:k;
         forecast=[now,local,Math.round(incoming),0,incoming?Math.ceil(hp/incoming):null,null];
@@ -1826,13 +1925,25 @@
       const fraction=assigned?assigned/plan.count:0;
       const oldLoss=(plan?.loss||0)*fraction,oldWard=(plan?.ward||0)*fraction;
       if(v.invasion){
-        const result=invasionPlan(v,s.at,s.left,out,total,k,history,{loss:oldLoss});
-        plan=result?.[5]||null;
-        local=plan?.count||0;
-        forecast=result?[now,...result.slice(0,5)]:null;
+        const pulses=new Map(series.filter(x=>x.next>old.at && x.next<=s.at).map(x=>[x.next,x.power]));
+        const absorbed=dt?Math.max(0,[...pulses.values()].reduce((n,x)=>n+x,0)/dt-incoming):0;
+        const result=invasionPlan(v,s.at,s.left,out,total,k,history,{
+          absorbed,pool:role?.[6]===0?role[8]:undefined,start:s.current?.start,pressure:s.current?.pressure,sampleStart:old.at});
+        const proposed=result?.[5];
+        if(!proposed){forecast=plan=null;local=0;return}
+        // Lock the ordinary goal within a pulse, except for a lethal hit.
+        if(changedWave || !plan || proposed.urgent || plan.urgent || proposed.eta<=3){
+          plan=proposed;planAt=now;local=plan.count;
+        }
+        forecast=[now,local,...result.slice(1,5)];
         return;
       }
-      plan=racePlan({hp,enemy,left:s.left,incoming,out,shield:v.shield,total,oldLoss,oldWard:incoming?oldWard:0});
+      const proposed=racePlan({hp,enemy,left:s.left,incoming,out,shield:v.shield,total,oldLoss,oldWard:incoming?oldWard:0,defender:!side});
+      const signature=proposed.level+'-'+proposed.count;
+      if(planCandidate!==signature){planCandidate=signature;candidateAt=now}
+      if(!plan || proposed.level===4 || proposed.eta<=3 || (now-planAt>=6000 && (now-candidateAt>=2000 || now-planAt>=12000))){
+        plan=proposed;planAt=now;
+      }
       local=plan?.count||0;
       forecast=[now,local,Math.round(incoming),Math.round(out),
         incoming?Math.ceil(hp/incoming):null,out?Math.ceil(enemy/out):null];
@@ -1840,12 +1951,35 @@
     function report(force=false){
       if(!connected()||!latest)return;
       const {s,play}=latest,now=Date.now();
-      const state=play+'-'+local;
+      const eligible=+!!(s.guardSpend && s.current?.cardsAllowed!==false && (!s.view.invasion || s.view.shield!=null));
+      let urgent=plan?.urgent||0;
+      if(urgent && role?.[8]!=null && role[8]<urgent){
+        const gap=s.view.invasion.power-s.view.attackHP-(s.view.shield||0)+1-role[8]*raidSingle;
+        urgent=Math.min(role[3],role[8]+Math.ceil(Math.max(0,gap)/170));
+      }
+      const i=s.view.invasion;
+      let bid=null;
+      if(allocation && i?.pulse>0 && i.next>s.at && role?.[6]!==1 && plan?.pulse===i.next){
+        const used=lastPulse===i.next;
+        let amount=used?lastPower:0,priority=used?3:0;
+        if(!used && s.view.shield!=null && rejectedPulse!==i.next && play && !s.safety && !s.badConnection && !s.series?.rank && !(s.charge>=100 && cfg.ult) &&
+           (s.current?.ready||0)<i.next-120 && (plan.goal>0 || role?.[11]>0)){
+          const move=raidMove(s);
+          if(move.kind==='card' && eligible){
+            amount=Math.round(move.power);priority=s.rankWait?.[move.rank]>200?2:1;
+          }else if(move.kind==='beam' && urgent){amount=s.current?.shieldPower||170;priority=1}
+        }
+        bid=[i.pulse,plan.goal,amount,priority,s.view.shield||0];
+      }
+      const state=[play,local,eligible,urgent,!!i,...(bid && (bid[1] || bid[2])?bid.slice(0,4):[])].join('-');
       if(!force && now-sentAt<10000 && (state===last || now-sentAt<500))return;
       const dt=sample?(now-sample.at)/1000:0;
       const rate=(x,y)=>dt>0 && x!=null && y!=null?Math.min(1000000,Math.max(0,Math.round((x-y)/dt))):0;
       const blocked=s.current?.blocked;
-      socket.send(JSON.stringify(['s',play,+s.guarding,rate(s.mine,sample?.damage),rate(blocked,sample?.blocked),local]));
+      const packet=['s',play,+s.guarding,rate(s.mine,sample?.damage),rate(blocked,sample?.blocked),local];
+      if(caps)packet.push(eligible,+!!s.view.invasion,urgent);
+      if(bid)packet.push(...bid);
+      socket.send(JSON.stringify(packet));
       sample={at:now,damage:s.mine,blocked};
       last=state;sentAt=now;
     }
@@ -1877,12 +2011,15 @@
       const waiting=s.phase==='scheduled' && prefs.auto;
       const play=+((waiting || starting || running && s.phase==='battle' && !s.safety) && !s.badConnection && !document.hidden &&
         now>=manualUntil && !anyModal() && (!s.noHero||s.guardSpend));
-      latest={s,play};
+      if(play)canPlayAt=now;
+      const brief=running && !document.hidden && !anyModal() && now>=manualUntil && canPlayAt && now-canPlayAt<3000;
+      latest={s,play:play || +!!brief};
       if(play && running && s.phase==='battle')analyse(s,now);
       if(socket && now>until+3000){close(false);next=now}
       if(!socket && now>=next){
         next=now+Math.min(30000,2000*2**Math.min(4,attempt++))+Math.random()*1000;
         until=now+6000;
+        caps=allocation=false;reconnectAt=now;
         const ws=socket=new WebSocket('wss://animesss-astra-team.inaricyn69.workers.dev'+key);
         ws.onopen=()=>{
           if(socket!==ws)return;
@@ -1892,13 +2029,16 @@
         ws.onmessage=e=>{
           if(socket!==ws)return;
           let v;try{v=JSON.parse(e.data)}catch{return}
-          if(!Array.isArray(v)||v[0]!=='role'||v.length!==6||!v.slice(1).every(x=>Number.isInteger(x)&&x>=0&&x<=150)||
+          if(Array.isArray(v) && v[0]==='caps' && v[1]===1 && !caps){caps=true;allocation=v[2]===2;report(true);return}
+          if(!Array.isArray(v)||v[0]!=='role'||!(v.length===6 || caps && (v.length===8 || v.length===9 || allocation && v.length===12))||!v.slice(1,9).every(x=>Number.isInteger(x)&&x>=0&&x<=150)||
+             (v.length===12 && (!v.slice(9).every(x=>Number.isSafeInteger(x)&&x>=0&&x<=1000000) || v[10]>1)) ||
              v[2]>v[3]||v[4]>v[3]||v[3]>v[5])return;
           const changed=!role || role[1]!==v[1] || role[4]!==v[4];
           role=v;assignedAt=Date.now();until=assignedAt+15500;attempt=0;
           if(v[2] && (changed || GM_getValue(storage)?.role?.[2]!==v[2]))
             GM_setValue(storage,{path:key,start,id:member,role:v,assignedAt});
-          if(changed){
+          if(changed && assignedAt-queueAt>=5000){
+            queueAt=assignedAt;
             const msg='Очередь №'+v[1]+' · щиты '+v[4]+'/'+v[3];
             if(running)records?.diagnostic(mode,msg);
             else records?.preflight?.(s.ident,mode,msg);
@@ -1923,7 +2063,10 @@
       const el=ui?.querySelector('[data-team-info]');
       const raid=s.view?.invasion;
       const hit=raid?.next>s.at && raid.power>0?' · '+(raid.boss?'Босс':'Удар')+' '+raid.power+' через '+Math.ceil((raid.next-s.at)/1000)+' с':'';
-      const label=(status || (s.view?.home?'Автоматическое распределение':''))+hit;
+      const goal=raid && role?.[6]===1?' · вручную':raid && plan?.pulse===raid.next?
+        ' · цель щита '+(role?.length===12 && role[9]===raid.pulse?role[11]:plan.goal):'';
+      const warning=raid && plan?.shortfall>0?' · не хватает защиты':raid && plan?.eta>s.left?' · не успеваем по урону':'';
+      const label=(status || (s.view?.home?'Автоматическое распределение':''))+hit+goal+warning;
       const strategy=key && role && s.view?.siege==='pair'?' · '+['Наступление','Лёгкая защита','Серии в щит','Усиленное сдерживание','Критическая защита'][level()]:'';
       if(running && strategy && strategy!==previousStrategy)records?.diagnostic(mode,'Тактика'+strategy);
       previousStrategy=strategy;
@@ -1933,8 +2076,14 @@
       const estimate=forecast && latest?.play && role && Date.now()-forecast[0]<6500 ? JSON.stringify(forecast):'';
       if(el&&el.dataset.estimate!==estimate)el.dataset.estimate=estimate;
     },close,target,level,
-    spent(s){if(s.guarding)lastLight=Date.now()},
-    active:()=>!!key,pending:()=>!!key && !latest?.s.view?.invasion && !role && Date.now()-firstJoin<650};
+    refused(){rejectedPulse=lastPulse;lastPower=0;lastPulse=0},
+    spent(s,move){if(s.guarding){lastPower=Math.round(move.power||s.current?.shieldPower||170);lastLight=Date.now();lastPulse=s.view?.invasion?.next||0}},
+    active:()=>!!key,pending:()=>{
+      const v=latest?.s.view;
+      const danger=v?.invasion?.power>=v?.attackHP+(v?.shield||0);
+      if(v?.invasion)return !!key && danger && (!role || !connected() || Date.now()-assignedAt>=15500) && Date.now()-reconnectAt<350;
+      return !!key && !role && Date.now()-firstJoin<650;
+    }};
   }
 
   function player(){
@@ -1945,9 +2094,9 @@
     const club=Array.from(document.querySelectorAll('a[href*="/clubs/"]')).find(a=>a.textContent.trim()==='Мой клуб');
     return {nick:nick.trim(),clubId:club?.pathname?.match(/^\/clubs\/(\d+)/)?.[1]};
   }
-  const journal=practice?null:astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.12.0',battle:inBattle,identity:player});
+  const journal=practice?null:astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.12.1',battle:inBattle,identity:player});
   const preferences=astraPreferences(), autoStart=practice?null:astraAutoStart(), travel=practice?null:astraTravel(player,inBattle), team=practice?null:astraTeam();
-  const services=practice?null:astraServices({version:'1.12.0',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
+  const services=practice?null:astraServices({version:'1.12.1',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
   if(!inBattle)return;
   const site=typeof unsafeWindow!=='undefined'?unsafeWindow:window;
   const ranks = ['e', 'd', 'c'];
@@ -2437,6 +2586,7 @@
       invasion:invasionInfo(b,v),attackMaxHP:number(b.attack_max_hp),
       attackHP:number(b.attack_hp),duel:b.duel_damage,crystal:b.crystal,
       attackScore:number(data.teams?.attack?.total_damage),defendScore:number(data.teams?.defend?.total_damage),
+      shieldDuration:int(rules.shield_duration_ms)??previous?.shieldDuration??18000,
       shield:int(home?.shield),shieldAt:int(data.lanesAt)??stamp,
       shieldMax:int(home?.shield_max)||int(rules.shield_cap)||int(b.shield_cap)||previous?.shieldMax||null,
       shieldBonus,blocked:int(v.shield_blocked),rush:bounded(b.rush_pct,0,20,0),
@@ -2502,7 +2652,7 @@
               if(!routeId || +(body?.battle?.id??body?.battle_id)===routeId){
                 if(meta?.issuedAt && (body?.ok===true || body?.definitive || body?.code==="rank_cooldown")){
                   const result=body.ok?"accepted":"refused";
-                  statusOfRequest(meta,result);
+                  statusOfRequest(meta,result,body);
                   journal.outcome(meta.issuedAt,body.code==="rank_cooldown"?"cooldown":result,body);
                 }
                 journal.capture(body,meta);
@@ -2684,9 +2834,26 @@
     for (const r of stockRanks) if (g.holds?.[r]) committed[r]=g.holds[r];
     nextAction=Math.max(nextAction,clock()+800);
   }
-  function statusOfRequest(meta,outcome) {
+  // A missing unit also returns false. Only delay once per out-of-range period.
+  let rangeGate=null;
+  function waitForRange(s,move){
+    if(s.inReach!==false || !s.pvp || s.guarding || s.practice){
+      rangeGate=null;return false;
+    }
+    if(move.award || !['beam','card','ultimate'].includes(move.kind))return false;
+    if(!rangeGate || rangeGate.id!==s.ident)rangeGate={id:s.ident,until:s.time+200};
+    return s.time<rangeGate.until;
+  }
+  function statusOfRequest(meta,outcome,error,missing=false) {
     if (!pending || !meta?.issuedAt || pending.time!==meta.issuedAt) return;
+    if(pending.outcome==='accepted')return;
     pending.outcome=outcome;
+    if(outcome==='refused' && !error?.rankCooldown && error?.code!=='rank_cooldown'){
+      const range=/out_of_range|подойдите ближе|слишком далеко|вне зоны удара/i.test(
+        String(error?.code||'')+' '+String(error?.message||error?.error||'').slice(0,350));
+      pending.clearRank=range || missing;
+      if(range && !pending.guarding)rangeGate={id:fight,until:clock()+1200};
+    }
   }
   const blocked=key=>clock()<(blockedUntil[key]||0);
   const activeID=root=>practice?(onRange(root)?'practice':null):int(root?.dataset.battleId)||routeId||state?.id;
@@ -2886,7 +3053,7 @@
     const shieldMax=live?.shieldMax||trainingShieldMax;
     return {side,siege,invasion,home,guarding,ended,fault,attackHP:a,defendHP:b,
       attackMax:live?.attackMaxHP??(pair && live?.attackHP!=null?live.maxHP:null)??max('attack'),defendMax:live?.maxHP??max('defend'),
-      shield,shieldMax,estimated:!live?.shieldMax,guardAt:Math.floor(shieldMax/10),strikeAt:Math.ceil(3*shieldMax/5),
+      shieldDuration:live?.shieldDuration??18000,shield,shieldMax,estimated:!live?.shieldMax,guardAt:Math.floor(shieldMax/10),strikeAt:Math.ceil(3*shieldMax/5),
       lead:lead==null?null:side==='defend'?-lead:lead};
   }
   let forcedBattle=null;
@@ -3284,6 +3451,7 @@
 
   const exactSlot=el=>el.dataset.stocked==='true' && el.hasAttribute('data-hand-slot') &&
     !!el.dataset.instance && !el.hasAttribute('data-rank-wait');
+  const captions=el=>[text(el),el?.getAttribute?.('aria-label'),el?.title].filter(Boolean);
   function selectionOK(root,move,direct=false) {
     const el=button(root,'supply');
     if (move.award) {
@@ -3298,9 +3466,10 @@
         /^серия/i.test(text($(root,'[data-supply-power]'))) || visible($(root,'[data-clear-copy]')))) return false;
     if (move.count===1 && visible($(root,'[data-clear-copy]')) && !/^серия/i.test(text($(root,'[data-supply-power]')))) return false;
     const guard=root.dataset.guarding==='true';
-    const verb=guard?/^(?:поставить )?щит/i:root.dataset.battleMode==='pvp'?/^(ударить|дать отпор)/i:/^ударить/i;
-    if (!verb.test(text(el))) return false;
-    const shown=text(el).replace(verb,'').match(/^\s*[·×:—-]?\s*(\d+)\s*([cde])(?:\s|$)/i);
+    const verb=guard?/^(?:поставить )?щит/i:root.dataset.battleMode==='pvp'?/^(ударить|(?:дать )?отпор)/i:/^ударить/i;
+    const labels=captions(el),caption=labels[0]||'';
+    if (!verb.test(caption)) return false;
+    const shown=caption.replace(verb,'').match(/^\s*[·×:—-]?\s*(\d+)\s*([cde])(?:\s|$)/i);
     const sel=$(root,'[data-supply-rank]'), qty=$(root,'[data-quantity]');
     if (sel && lowerRank(sel.value)!==move.rank || qty && +qty.value!==move.count) return false;
     if (shown) return +shown[1]===move.count && lowerRank(shown[2])===move.rank;
@@ -3318,6 +3487,7 @@
       if (root.dataset.battleMode!=='pvp' || root.dataset.spectator==='true' ||
           check.fault || check.ended || check.side!==s.side || check.guarding!==s.guarding ||
           guardTarget(check)!==check.guarding ||
+          (check.guarding && check.invasion && (move.kind==='ultimate' || move.count>1 || s.series?.automatic)) ||
           (check.guarding && (!wardRoom({...s,view:check}) ||
             move.kind==='ultimate' && !fitsBBB({...s,view:check},move.combo))) ||
           (check.guarding && move.kind!=='beam' && (!s.guardSpend || prefs.spend!==true))) return;
@@ -3330,7 +3500,7 @@
     } else control.click();
   }
   function recordAction(s,move) {
-    team?.spent(s);
+    team?.spent(s,move);
     const now=clock(), previous={...committed}, priorUsed=inventoryCheck && {...inventoryCheck.used};
     const priorRanks={};
     for (const r of stockRanks) {
@@ -3407,7 +3577,7 @@
     if (!selectionOK(root,move) || !enabled(hit)) {
       if (move.award && s.time>=nextSupplyNotice) {
         records?.diagnostic(mode,'Серия ×3 '+move.rank.toUpperCase()+' · '+
-          (/считаем карты/i.test(text(hit))?'идёт подсчёт':!enabled(hit)?'удар недоступен':'не подтверждён состав'));
+          (captions(hit).some(x=>/считаем карты|^проверка/i.test(x))?'идёт подсчёт':!enabled(hit)?'удар недоступен':'не подтверждён состав'));
         nextSupplyNotice=s.time+5000;
       }
       if (move.award || !move.exact && s.exactHand.length && !enabled(hit) && selectionOK(root,move)) {
@@ -3442,7 +3612,9 @@
       records?.outcome(p.time,'screenRefusal');
       records?.diagnostic(mode,'Ульта · отказ на экране, заряд 100%');
     }
+    if(p.outcome==='refused' && p.clearRank && (readyMoved || countMoved || casting))p.outcome='unknown';
     if (p.outcome==='refused') {
+      if(p.guarding && s.view?.invasion)team?.refused();
       committed=p.previous;
       if (inventoryCheck && p.priorUsed) { inventoryCheck.used=p.priorUsed;rememberStock(); }
       if (p.kind!=='beam') lifecycle?.checkpoint(null);
@@ -3457,7 +3629,12 @@
           if(delay===1000)nextAction=Math.max(nextAction,retryUlt.at);
         }
         fallback='Сайт отклонил ульту · продолжаю обычные атаки';
-      } else if (p.kind==='card') waitFor('rank-'+p.rank,Math.max(2000,s.rankDelay));
+      } else if (p.kind==='card') {
+        if(p.clearRank && p.countBefore!=null && s.ownCount===p.countBefore){
+          blockedUntil['rank-'+p.rank]=p.priorRanks?.[p.rank]||0;
+          if(p.award && s.series?.rank===p.rank && s.series.keyboard)takeoverRank=p.rank;
+        }else waitFor('rank-'+p.rank,Math.max(2000,s.rankDelay));
+      }
       pending=null;
       // Re-read the budget and cooldowns before selecting the next attack.
       return true;
@@ -3600,7 +3777,7 @@
     if(takeoverRank && (s.series.rank!==takeoverRank || !cfg.siteSeries || !cfg.batch)){
       takeoverRank=lastAward='';
     }
-    const routeSeries=team?.active() && s.view?.siege==='pair' && (team.level()>=2 ? !s.guarding || !team.target(s.view) : s.guarding);
+    const routeSeries=s.view?.invasion ? s.guarding || guardTarget(s.view) : team?.active() && s.view?.siege==='pair' && (team.level()>=2 ? !s.guarding || !team.target(s.view) : s.guarding);
     const site=!routeSeries && !takeoverRank && siteControls(s,cfg) && !(s.pvp && guardTarget(s.view) && !s.guardSpend);
     if(site===s.series.automatic)return false;
     if(!s.sending && !anyModal() && !document.hidden){
@@ -3667,7 +3844,7 @@
     if (pending?.outcome==='refused' && waitForGame(root,s)) return;
     const guard=guardTarget(s.view);
     if (s.pvp && guard!==s.guarding) {
-      if(guard && s.series?.automatic && !s.guardSpend){releaseSeries(root);return;}
+      if(guard && s.series?.automatic && (!s.guardSpend || s.view?.invasion)){releaseSeries(root);return;}
       if (job) { closeOurDeck(); return; }
       if (waitForGame(root,s)) return;
       note=guard?'Умная защита · жду переключения на щит':'Умная защита · возвращаюсь к удару';
@@ -3714,12 +3891,12 @@
     if(s.seriesVisible && s.series?.automatic && siteControls(s,cfg) && s.series.rank && s.inReach!==false){
       const r=s.series.rank;
       const eligible=!s.cooling?.[r] && !s.handOnly && canSpendSeries(s,cfg,r);
-      const attempted=/повтор вручную/i.test(text($(root,'[data-strike-guide]')));
-      if(!eligible || attempted)lastAward='';
+      const attempted=captions($(root,'[data-strike-guide]')).some(x=>/^(повтор )?вручную/i.test(x));
+      if(!eligible)lastAward='';
       else {
         if(lastAward!==r){lastAward=r;awardSince=s.time;}
         const elapsed=s.time-awardSince;
-        if(elapsed<180){note='Серия сайта ×3 '+r.toUpperCase();return;}
+        if(!attempted && elapsed<180){note='Серия сайта ×3 '+r.toUpperCase();return;}
         // Disable the native timer first. A new tick checks rank, range, balances
         // and cooldown again before E. Never retry a submitted site action.
         if(s.series.keyboard && (s.guarding || !s.pvp || s.view.siege!=='pair' || s.inReach===true)){
@@ -3730,8 +3907,8 @@
         }
       }
     }else lastAward='';
-    const light=s.guarding && team?.active() && team.level()===1;
-    const move=light?decide({...s,maxBatch:1,series:{used:[]},canUlt:false},mode,cfg):decide(s,mode,cfg);
+    const light=s.guarding && (s.view?.invasion || team?.active() && team.level()===1);
+    const move=s.guarding && s.view?.invasion?raidMove(s):light?decide({...s,maxBatch:1,series:{used:[]},canUlt:false},mode,cfg):decide(s,mode,cfg);
     if(s.quick && s.charge>=100 && s.canUlt && !s.guarding && cfg.quickCombo!=='off'){
       const why=ultShortage(s,effective(s,cfg));
       if(why && why!==lastSupplyNotice && s.time>=nextSupplyNotice){
@@ -3746,6 +3923,7 @@
       note='Ульта · до открытия пути '+Math.ceil(s.teamLeft)+' мс';
       return;
     }
+    if(waitForRange(s,move)){note='Проверяю дистанцию';return;}
     note=move.reason;
     play(root,s,move);
   }
