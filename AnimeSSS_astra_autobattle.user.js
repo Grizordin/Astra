@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AnimeSSS — Астра · Автобой PvE
 // @namespace    https://animesss.tv/
-// @version      1.12.1
+// @version      1.12.2
 // @description  Автобой PvE и PvP. В командном бою передаёт роль и темп через Cloudflare. При первом входе на каждой версии отправляет в Discord ник, клуб, сайт, версию, IP, страну и User-Agent. Журнал и счёт PvP уходят в Cloudflare после боя.
 // @homepageURL  https://github.com/Grizordin/Astra
 // @supportURL   https://github.com/Grizordin/Astra/issues
@@ -15,6 +15,7 @@
 // @connect      animesss-astra-team.inaricyn69.workers.dev
 // @grant        GM_info
 // @grant        GM_openInTab
+// @grant        window.focus
 // @grant        unsafeWindow
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -760,6 +761,7 @@
             return typeof value==='boolean'?value:null;
           }catch{return null;}
         };
+        let offlineAt=null,slowAt=-Infinity;
         let shared=null, viewer={}, ownRev=0, delay=0, rankReady={}, check;
         // The new arena can omit spent_b. Start a local budget only from a confirmed
         // zero-action snapshot. An attempted cast reserves three even if its receipt is lost.
@@ -801,6 +803,8 @@
         }
         function privateView(v,revision,at) {
           if(!v || revision<ownRev || viewer.user_id && v.user_id && v.user_id!==viewer.user_id)return;
+          if(pending?.award && pending.countBefore!=null && int(v.action_count)===pending.countBefore)
+            pending.verifiedAt=clock();
           ownRev=revision;
         const next=fields(v,'user_id club_id joined after_shield shield_cooldown_ms switch_defence switch_from other_battle_id no_hero spectator side lane_no ready_at_ms ultimate_ready_at_ms energy damage shield_blocked action_count spent_e spent_d spent_c spent_b');
         if ('hero' in v) next.hero=fields(v.hero,'attack_bonus_bps strike_power defense_bonus_bps shield_power');
@@ -850,6 +854,10 @@
           const scores=s.scores?.[viewer.side];
           const mine=viewer.user_id && Array.isArray(scores) && scores.find(x=>x?.uid===viewer.user_id);
           if(mine && rev>=ownRev && int(mine.blocked)!=null)viewer.shield_blocked=int(mine.blocked);
+          if(offlineAt!=null && s.viewer && !document.hidden && running){
+            journal.diagnostic(mode,'Связь с ареной восстановлена · '+Math.round(clock()-offlineAt)+' мс');
+            offlineAt=null;
+          }
           estimateB(s);
           if(team && rev>=ownRev)viewer.tactics={...viewer.tactics,...fields(team,'awake_ms')};
           clocks(s);
@@ -864,7 +872,10 @@
         const opts=Object.create(config);
         if(typeof config.disconnect==='function')Object.defineProperty(opts,'disconnect',{value:function(){
           try {
-            if(running)journal.diagnostic(mode,'Разрыв связи с ареной');
+            if(running && !document.hidden && offlineAt==null){
+              offlineAt=clock();
+              journal.diagnostic(mode,navigator.onLine===false?'Нет сети · разрыв связи с ареной':'Разрыв связи с ареной');
+            }
             if(state?.id===battle){state.stale=-1;lostAt=clock();}
           }catch{}
           return Reflect.apply(config.disconnect,config,arguments);
@@ -876,12 +887,17 @@
         const live=original.call(this,opts);
         if(typeof live?.request!=='function')return live;
         const out=Object.create(live);
+        transportRoot=root;
         Object.defineProperty(out,'request',{value:function(action,args){
+          const began=clock();
+          const write=/^battle_(basic|supply|supply_card|ultimate|shield)$/.test(action);
+          if(write && pending)pending.sent=true;
           const task=Reflect.apply(live.request,this===out?live:this,arguments);
           try{
             if(!/^battle_(state|receipt|basic|supply(?:_card)?|ultimate|slots|signal|join|set_hero|move|repair(?:_card)?|shield)$/.test(action))return task;
             let meta,reservation=null;
             if(action==='battle_supply' && +args?.quantity===3)observeSiteSeries(root,args);
+            if(write && pending)pending.sent=true;
             const stamp=pending?.time;
             if(action==='battle_receipt'){
               meta=check?.meta;
@@ -901,6 +917,10 @@
               check={meta,reservation};
             }
             task.then(r=>{
+              if(write && running && clock()-began>=800 && clock()-slowAt>=5000){
+                slowAt=clock();
+                journal.diagnostic(mode,'Медленный ответ арены · '+Math.round(slowAt-began)+' мс');
+              }
               if(!r?.ok || r.battle_id && +r.battle_id!==battle)return;
               if(action==='battle_state')return update(r);
               if(shared?.battle && int(r.rush_pct)!=null && int(r.server_time_ms)>=shared.server_time_ms)
@@ -1419,15 +1439,16 @@
       if(owned)refresh();
       else if(planned && same(planned,get(scheduled)))savePlan({...planned,...intent(),mode,bbb:cfg.quickCombo==='bbb'});
     }
-    function claim(root,s,resume){
+    function claim(root,s,resume,requireLease=false){
       const here=info(root,s), previous=get(active);
+      if(resume && here && travel.gate(here))return false;
       if(resume && (!same(planned,here) || !(same(planned,previous)||same(planned,get(scheduled)))))return false;
-      if(!here)return !resume;
+      if(!here)return !resume && !requireLease;
       if(held(previous) && same(previous,here))return false;
       const continuing=same(previous,here);
       const next={...here,...intent(),owner,until:clock()+8000,bbb:cfg.quickCombo==='bbb',
         guard:continuing?previous.guard:null};
-      if(!put(active,next))return !resume;
+      if(!put(active,next))return !resume && !requireLease;
       if(get(active)?.owner!==owner)return false;
       owned=planned=next;
       heartbeat=clock()+2000;
@@ -1485,6 +1506,10 @@
       const skip=skipped(here,settings.skip);
       box.disabled=checking;
       box.checked=!!settings.auto;
+      if(here && (resume || settings.auto && !skip) && onTime(here) && !s.terminal){
+        const blocked=travel.gate(here);
+        if(blocked){enlist.release();planned=null;tip.textContent=blocked;return;}
+      }
       const joined=s.current?.joined ?? (s.noHero || (!enlist.owns() && !gameControl($(root,'[data-enlist]'))));
       const selection=here && settings.auto && !skip && onTime(here) && s.at>=here.at-300000?travel.choice(here):undefined;
       if(enlist.owns() && s.at>=here?.at && /Перейти|Защищать другой город|Сторона закреплена/.test(text($(root,'[data-enlist]')))){
@@ -1552,6 +1577,28 @@
     const day=86400000, start=61200000, preflight=start-420000, travelAt=start-300000, uid=crypto.randomUUID();
     const nav=performance.getEntriesByType('navigation')[0];
     let skew=0;
+    // Only a newly opened, tagged tab can consume this short-lived request.
+    const focusKey='astra:arena-focus:v1';
+    if(inArena && location.hash?.startsWith('#astra-focus-')){
+      const ticket=GM_getValue(focusKey);
+      if(ticket && location.hash==='#astra-focus-'+ticket.token && location.origin+location.pathname===ticket.url){
+        GM_deleteValue(focusKey);
+        try{window.history.replaceState(window.history.state,'',location.pathname+location.search)}catch{}
+        let done=false;
+        const finish=()=>{done=true;};
+        const ask=()=>{
+          if(done || Date.now()>ticket.until || document.hasFocus())return finish();
+          try{window.focus()}catch{}
+        };
+        if(!document.hasFocus() && Date.now()<=ticket.until){
+          window.addEventListener('focus',finish,{once:true});
+          window.addEventListener('pagehide',finish,{once:true});
+          ask();
+          setTimeout(ask,350);
+          setTimeout(ask,1200);
+        }
+      }
+    }
     function parse(doc,received){
       const entries=new Map();
       for(const el of doc.querySelectorAll('[data-cw-header],[data-cw-server-clock]')){
@@ -1588,6 +1635,51 @@
         }catch{fail()}
       });
     }
+    const managed=c=>['2','440'].includes(c);
+    const cacheKey=(c,t)=>'astra:orders:v1:'+c+':'+t;
+    let checkingOrder=null,notice;
+    function showOrder(v){
+      const orders=Object.entries(v?.orders||{}).filter(([id,x])=>/^[1-9]\d{0,9}$/.test(id) && ['skip','hold'].includes(x));
+      if(!orders.length){notice?.remove();notice=null;return;}
+      if(!document.body)return;
+      if(!notice){
+        notice=document.createElement('aside');
+        notice.id='astra-club-order';
+        notice.setAttribute('role','status');
+        notice.style.cssText='position:fixed;bottom:16px;left:16px;z-index:2147483600;max-width:min(360px,88vw);padding:12px 16px;border:1px solid #af7386;border-radius:12px;background:#302134;color:#ffedcd;font:14px/1.5 system-ui;box-shadow:0 4px 22px #130f2080;pointer-events:none';
+        document.body.append(notice);
+      }
+      const title='Астра · Координатор клуба '+v.club+' · '+orders.map(([id,x])=>'№'+id+(x==='skip'?' пропускаем':' ждём команды')).join(' · ')+'. Автовход и автостарт приостановлены.';
+      if(notice.textContent!==title)notice.textContent=title;
+    }
+    async function consult(club,at){
+      const k=cacheKey(club,at),now=Date.now()+skew,prev=GM_getValue(k);
+      if(prev?.until>now && !(prev.checked<at && now>=at))return prev.value;
+      if(checkingOrder?.k===k)return checkingOrder.task;
+      const task=request(club,at).then(v=>{
+        const last=GM_getValue(k);
+        if(last?.checked>now)return last.value;
+        const value=v||last?.value||null;
+        GM_setValue(k,{checked:now,until:v&&now>=at&&!Object.values(v.orders||{}).includes('hold')?at+600000:now+(!v||at-now<=30000?5000:15000),value});
+        GM_deleteValue(cacheKey(club,at-day));
+        if(identify().clubId===club)showOrder(value);
+        return value;
+      }).finally(()=>{if(checkingOrder?.task===task)checkingOrder=null});
+      checkingOrder={k,task};
+      return task;
+    }
+    function gate(plan){
+      const c=identify().clubId,t=plan.at,now=Date.now()+skew;
+      if(!managed(c)||now<t-300000||now>=t+600000)return '';
+      const saved=GM_getValue(cacheKey(c,t));
+      if(!saved || saved.until<=now || saved.checked<t && now>=t){
+        consult(c,t).catch(()=>{});
+        return 'Проверяю команду координатора';
+      }
+      const order=saved.value?.orders?.[plan.id];
+      return order==='skip'?'По команде координатора пропускаем бой №'+plan.id:
+        order==='hold'?'Бой №'+plan.id+' · ждём команды координатора':'';
+    }
     function identify(){
       const user=identity();
       if(inArena && !user.clubId && state?.club && !state.spectator)user.clubId=String(state.club);
@@ -1619,7 +1711,9 @@
         const name=identity().nick;
         if(!name)return;
         if(!inArena)enableAutoOnce('astra:panel:1:'+name);
-        if(now%day<preflight || now%day>=start+600000)return;
+        if(now%day<preflight || now%day>=start+600000){showOrder(null);return;}
+        const currentClub=identify().clubId;
+        showOrder(managed(currentClub)?GM_getValue(cacheKey(currentClub,Math.floor(now/day)*day+start))?.value:null);
         const allowed=()=>name && identity().nick===name && GM_getValue('astra:panel:1:'+name)?.auto;
         if(!allowed())return;
         const k=key(name,now), old=GM_getValue(k+':lock');
@@ -1651,15 +1745,19 @@
           const priorChoice=GM_getValue(k+':choice');
           if(multiple && !club)return;
           const previous=priorChoice?.club===club && priorChoice?.at===at?priorChoice:null;
-          const coordinated=multiple && ['2','440'].includes(club);
-          const decision=coordinated && (!previous || now<at || previous.checked<at)
-            ?await request(club,at):null;
+          const coordinated=managed(club);
+          const decision=coordinated
+            ?await consult(club,at):GM_getValue(cacheKey(club,at))?.value;
           if(!allowed() || GM_getValue(k+':lock')?.uid!==uid || identify().clubId!==club)return;
-          const command=decision?.id?decision:previous?.explicit?previous:null;
+          const command=multiple?(decision?.id?decision:previous?.explicit?previous:null):null;
           const joined=GM_getValue(k+':joined');
           const match=command?entries.find(e=>e.id===String(command.id)&&e.duty===command.duty):
             entries.find(e=>e.id===joined)||entries.find(e=>e.duty==='attack')||(!multiple?entries[0]:null);
           if(!match || Date.now()+skew>=match.end)return;
+          if(['hold','skip'].includes(decision?.orders?.[match.id])){
+            GM_setValue(k+':lock',{until:now>=at && decision.orders[match.id]==='skip'?match.end:Math.min(match.end,now+(at-now<=30000?5000:15000))});
+            return;
+          }
           const opts=GM_getValue('astra:panel:1:'+name);
           if(String(opts?.skip?.id)===match.id && opts.skip.at===match.at)return;
           const result={id:match.id,at,club,multiple,duty:match.duty,explicit:!!command,checked:now};
@@ -1680,11 +1778,20 @@
              inArena && !multiple || joined && (!command || Date.now()+skew>=at))return;
           const active=GM_getValue('astra:running:v2');
           if(String(active?.id)===match.id && active.until>Date.now())return;
+          const token=crypto.randomUUID(),url=match.url+'#astra-focus-'+token;
+          GM_setValue(focusKey,{token,url:match.url,until:Date.now()+12000});
           if(typeof GM_openInTab==='function'){
-            try{await GM_openInTab(match.url,{active:true,insert:true,setParent:true});return;}catch{}
+            try{
+              const tab=await GM_openInTab(url,{active:true,insert:true,setParent:true});
+              if(tab!==false && tab!==null){
+                try{tab?.focus?.()?.catch?.(()=>{})}catch{}
+                return;
+              }
+            }catch{}
           }
-          const tab=window.open(match.url,'_blank');
-          if(tab){tab.opener=null;tab.focus();}else location.assign(match.url);
+          const tab=window.open(url,'_blank');
+          if(tab){tab.opener=null;tab.focus();}
+          else if(GM_getValue(focusKey)?.token===token)GM_deleteValue(focusKey);
         };
         if(navigator.locks?.request)await navigator.locks.request(k,{ifAvailable:true},lock=>lock&&claim());
         else await claim();
@@ -1693,7 +1800,7 @@
     const tick=()=>{poll();const t=(Date.now()+skew)%day;setTimeout(tick,t>=preflight && t<start+600000?5000:Math.min(60000,(preflight-t+day)%day+100))};
     if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',tick,{once:true});else tick();
     document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll()});
-    return {mark,choice};
+    return {mark,choice,gate};
   }
 
   // Use only this room's samples. Boss powers may differ across pulses.
@@ -2094,9 +2201,9 @@
     const club=Array.from(document.querySelectorAll('a[href*="/clubs/"]')).find(a=>a.textContent.trim()==='Мой клуб');
     return {nick:nick.trim(),clubId:club?.pathname?.match(/^\/clubs\/(\d+)/)?.[1]};
   }
-  const journal=practice?null:astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.12.1',battle:inBattle,identity:player});
+  const journal=practice?null:astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.12.2',battle:inBattle,identity:player});
   const preferences=astraPreferences(), autoStart=practice?null:astraAutoStart(), travel=practice?null:astraTravel(player,inBattle), team=practice?null:astraTeam();
-  const services=practice?null:astraServices({version:'1.12.1',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
+  const services=practice?null:astraServices({version:'1.12.2',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
   if(!inBattle)return;
   const site=typeof unsafeWindow!=='undefined'?unsafeWindow:window;
   const ranks = ['e', 'd', 'c'];
@@ -2835,7 +2942,7 @@
     nextAction=Math.max(nextAction,clock()+800);
   }
   // A missing unit also returns false. Only delay once per out-of-range period.
-  let rangeGate=null;
+  let transportRoot=null,rangeGate=null;
   function waitForRange(s,move){
     if(s.inReach!==false || !s.pvp || s.guarding || s.practice){
       rangeGate=null;return false;
@@ -3660,6 +3767,21 @@
       pending=null;
       return false;
     }
+    // The site can consume KeyE without issuing a supply request. Only release
+    // an unsent selection with fresh personal counters and no native receipt.
+    if(p.award && !p.sent && !p.outcome && age>=1000 && root===transportRoot &&
+       p.verifiedAt>p.time+500 && s.ready && !s.safety && !s.badConnection && !s.sending &&
+       p.countBefore!=null && s.current.actionCount===p.countBefore && s.series?.rank===p.rank &&
+       root.dataset.userId && navigator.onLine!==false){
+      let clear=false;
+      try{clear=sessionStorage.getItem('clubs-war-battle:'+root.dataset.userId+':'+s.ident)===null}catch{}
+      if(clear){
+        p.clearRank=true;p.outcome='refused';
+        waitFor('handOnly',1200);
+        records?.diagnostic(mode,'Серия ×3 '+p.rank.toUpperCase()+' · нет отправки, продолжаю');
+        return true;
+      }
+    }
     if (age>=4000 && s.ready && !s.safety) {
       records?.uncertain(p.time);
       if (p.kind==='ultimate') {
@@ -3712,7 +3834,7 @@
     }
     const token=++epoch;
     starting=true;
-    function begin() {
+    function begin(requireLease=false) {
       if (token!==epoch) return;
       if (fight!==id) {
         seriesRanks.clear();
@@ -3726,7 +3848,7 @@
       }
       const current=arena(), fresh=current && read(current);
       if (!fresh || fresh.ident!==id || fresh.safety || document.hidden || anyModal() ||
-          (lifecycle && !lifecycle.claim(current,fresh,resume)))
+          (lifecycle && !lifecycle.claim(current,fresh,resume,requireLease)))
         return stop('Ожидание активной вкладки и готовности арены',true);
       fight=id;
       fightRole=fresh.pvp?fresh.side:'pve';
@@ -3749,13 +3871,27 @@
       render(s);
       schedule(0);
     }
-    if (navigator.locks?.request) {
+    let entered=false;
+    const failed=err=>{
+      if(token!==epoch)return;
+      if(entered || !lifecycle){
+        stop(entered?'Ошибка запуска арены':'Не удалось проверить другие вкладки',true);
+        return;
+      }
+      // A rejected Web Locks operation is different from a held lock. Use
+      // the existing shared Tampermonkey lease, requiring a verified owner.
+      entered=true;
+      try{begin(true)}catch{stop('Ошибка запуска арены',true)}
+    };
+    try{
+      if(!navigator.locks?.request){entered=true;begin();return;}
       navigator.locks.request(configKey+'.battle.'+id,{ifAvailable:true},lock=>{
-        if (token!==epoch) return;
-        if (!lock) return stop('Автобой уже запущен в другой вкладке',true);
-        return new Promise(resolve=>{ releaseLock=resolve; begin(); });
-      }).catch(()=>{ if (token===epoch) stop('Не удалось проверить другие вкладки',true); });
-    } else begin();
+        if(token!==epoch)return;
+        entered=true;
+        if(!lock)return stop('Автобой уже запущен в другой вкладке',true);
+        return new Promise(resolve=>{releaseLock=resolve;begin()});
+      }).catch(failed);
+    }catch(err){failed(err)}
   }
   function limitedSeries(opt){
     return ranks.some(r=>opt.limit[r]!=null || opt.keep[r]>0);
@@ -3907,6 +4043,21 @@
         }
       }
     }else lastAward='';
+    // A single during rank cooldown clears the native batch selection. With
+    // the field offscreen the game never reselects the same award by itself.
+    if(!s.seriesVisible && s.series?.automatic && s.series.rank && !s.series.direct &&
+       root.dataset.arenaVisible==='false' && root.dataset.screen==='battle' &&
+       siteControls(s,cfg) && !blocked('reselect') && (!s.current?.award || s.current.award===s.series.rank) &&
+       decide({...s,series:{...s.series,ready:true}},mode,cfg).award){
+      const toggle=$(root,'button[data-strike-size="3"]');
+      if(enabled(toggle) && (!lifecycle || lifecycle.canFire())){
+        waitFor('reselect',700);
+        toggle.click();
+        // Re-read all site controls, counters and costs on the next tick.
+        note='Выбираю серию ×3 '+s.series.rank.toUpperCase();
+        return;
+      }
+    }
     const light=s.guarding && (s.view?.invasion || team?.active() && team.level()===1);
     const move=s.guarding && s.view?.invasion?raidMove(s):light?decide({...s,maxBatch:1,series:{used:[]},canUlt:false},mode,cfg):decide(s,mode,cfg);
     if(s.quick && s.charge>=100 && s.canUlt && !s.guarding && cfg.quickCombo!=='off'){
