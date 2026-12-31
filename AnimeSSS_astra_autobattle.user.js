@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AnimeSSS — Астра · Автобой PvE
 // @namespace    https://animesss.tv/
-// @version      1.12.3
+// @version      1.13.0
 // @description  Автобой PvE и PvP. В командном бою передаёт роль и темп через Cloudflare. При первом входе на каждой версии отправляет в Discord ник, клуб, сайт, версию, IP, страну и User-Agent. Журнал и счёт PvP уходят в Cloudflare после боя.
 // @homepageURL  https://github.com/Grizordin/Astra
 // @supportURL   https://github.com/Grizordin/Astra/issues
@@ -1245,7 +1245,7 @@
       const enlist=$(root,'button[data-enlist]');
       const joined=live?.joined ?? (s.noHero || text(enlist)==='Выбрать SSS');
       if(joined){release();return false}
-      if(s.at<plan.at-300000)return say('Автовступление с 19:55 МСК');
+      if(s.at<plan.at-300000)return say(plan.at%86400000===62100000?'Автовступление с 20:10 МСК':'Автовступление с 19:55 МСК');
       if(s.terminal || s.at>=plan.end || !['scheduled','battle'].includes(s.phase) ||
          root.dataset.spectator==='true' || live?.spectator || root.dataset.mode==='preview' ||
          (state?.id && state.id!==plan.id) || live?.owner && root.dataset.userId && String(live.owner)!==root.dataset.userId)
@@ -1322,7 +1322,7 @@
       }
       if(!choices.length && !(heroes.value==='0' && /^Без SSS/i.test(heroes.selectedOptions[0]?.text.trim()) &&
          /^Обновить список SSS$/i.test(text(more))))return say('Жду подтверждения списка SSS');
-      if(!same(get(key),plan) || get(key)?.owner!==owner || !readPrefs().auto ||
+      if(!same(get(key),plan) || get(key)?.owner!==owner || !readPrefs().auto || plan.at%86400000===62100000 && readPrefs().arenaAuto===false ||
          !put(key,{...previous,sent:now,until:now+5000}) || get(key)?.sent!==now)return true;
       join.click();
       return say(choices.length?'Вступаю с выбранным SSS':'Доступных SSS нет · вступаю без героя');
@@ -1330,11 +1330,11 @@
     return {tick,release,owns:()=>!!form};
   }
 
-  // A persistent preference arms individual 20:00 Moscow battles. The tab lease,
+  // A persistent preference arms separate 20:00 and 20:15 Moscow battles. The tab lease,
   // the cancellation marker and pending actions always belong to one battle.
   function astraAutoStart(){
     const scheduled='astra:scheduled:v1', active='astra:running:v2', owner=crypto.randomUUID();
-    let box, tip, planned=null, owned=null, retryAt=0, heartbeat=0, problem='';
+    let box, arenaBox, tip, planned=null, owned=null, retryAt=0, heartbeat=0, problem='';
     const get=k=>{try{return GM_getValue(k,null);}catch{return null;}};
     function put(k,v){
       try{if(v)GM_setValue(k,v);else GM_deleteValue(k);problem='';return true;}
@@ -1347,11 +1347,14 @@
       let end=known?.end || int(header?.dataset.end);
       // In the app the header can be absent or point to a different battle.
       // Trust a Moscow rule only when the arena's own timer agrees with it.
-      if((!at || !end) && /20:00\s*[–—-]\s*20:10\s*\(Europe\/Moscow\)/.test(text($(root,'[data-rule-times]')))){
+      const rules=text($(root,'[data-rule-times]'));
+      const slot=/20:15\s*[–—-]\s*20:25\s*(?:\(Europe\/Moscow\)|МСК)/.test(rules)?62100000:
+        /20:00\s*[–—-]\s*20:10\s*(?:\(Europe\/Moscow\)|МСК)/.test(rules)?61200000:0;
+      if((!at || !end) && slot){
         const left=parseTime(root);
         if(left!=null && ['scheduled','battle'].includes(s.phase)){
           const estimate=s.at+left*1000-(s.phase==='battle'?600000:0);
-          const target=Math.round((estimate-61200000)/86400000)*86400000+61200000;
+          const target=Math.round((estimate-slot)/86400000)*86400000+slot;
           if(Math.abs(estimate-target)<90000 && (!at || at===target) && (!end || end===target+600000)){
             at=target;end=target+600000;
           }
@@ -1360,18 +1363,22 @@
       const who=root.dataset.userId || player().nick;
       const type=root.dataset.battleMode||known?.mode;
       const role=s.side||known?.side||header?.dataset.duty;
+      const arenaJoin=role==='arena' && at%86400000===62100000 && end===at+600000 &&
+        header?.dataset.battleId===String(s.ident) && header.pathname==='/clubs_war_battle/'+s.ident+'/' &&
+        (s.phase==='scheduled'||known?.joined===false) && !known?.otherBattle;
       if(!s.ident || !who || !at || !end || end<=at || root.dataset.mode==='preview' ||
          root.dataset.spectator==='true' || known?.spectator || routeId && routeId!==s.ident ||
          (known?.mode && known.mode!==type) ||
-         (type==='pvp' ? !s.pvp || !['attack','defend'].includes(role) ||
+         (type==='pvp' ? !s.pvp || !arenaJoin && !['attack','defend'].includes(role) ||
            (s.phase!=='scheduled' && !!s.view.fault && !(known?.joined===false &&
-             s.view.fault.startsWith('Вступите в PvP') && (s.view.invasion||!positionSide(root)||positionSide(root)===role))) : type!=='pve' || known?.side==='defend'))return null;
+             s.view.fault.startsWith('Вступите в PvP') && (arenaJoin||s.view.invasion||!positionSide(root)||positionSide(root)===role))) : type!=='pve' || known?.side==='defend'))return null;
       return {id:s.ident,at,end,who:String(who),mode,role:s.pvp?role:'pve'};
     }
     const same=(a,b)=>!!(a && b && a.id===b.id && a.at===b.at && a.who===b.who &&
       (a.role||'pve')===(b.role||'pve'));
     const intent=()=>({schema:settingsRevision,shield:arena()?.dataset.guarding==='true',guardSpend:prefs.spend===true});
-    const onTime=p=>!!p && p.at%86400000===17*3600000;
+    const isArena=p=>p?.at%86400000===62100000;
+    const onTime=p=>!!p && (p.at%86400000===61200000 || isArena(p) && p.end===p.at+600000 && ['attack','defend','arena'].includes(p.role));
     const skipped=(p,skip)=>!!p && skip?.id===p.id && skip.at===p.at;
     const held=p=>p?.owner && p.owner!==owner && p.until>clock();
     const enlist=astraEnlist({get,put,owner,same});
@@ -1413,10 +1420,23 @@
       label.innerHTML='<input type="checkbox" data-autostart>Автовступление с 19:55 и автостарт в 20:00 МСК';
       tip=document.createElement('small');
       tip.dataset.startHint='';
-      $(ui,'[data-plan]').append(label,tip);
+      const second=document.createElement('label');
+      second.innerHTML='<input type="checkbox" data-arena-auto>Также арена клубов · вход с 20:10, старт в 20:15 МСК';
+      $(ui,'[data-plan]').append(label,second,tip);
+      arenaBox=second.firstElementChild;
+      arenaBox.checked=prefs.arenaAuto!==false;
+      arenaBox.disabled=!prefs.auto;
+      arenaBox.onchange=()=>{
+        remember({arenaAuto:arenaBox.checked});
+        if(!arenaBox.checked && isArena(planned) && !running && !starting){
+          enlist.release();planned=null;
+        }
+        retryAt=0;schedule(0);
+      };
       box=label.firstElementChild;
       box.checked=!!prefs.auto;
       box.onchange=()=>{
+        arenaBox.disabled=!box.checked;
         if(!box.checked){
           remember({auto:false});
           if(!running && !starting)cancel();
@@ -1425,7 +1445,7 @@
         const root=arena(), s=root && read(root), plan=s && info(root,s);
         if(!saveOptions()){box.checked=false;return;}
         remember({auto:true,skip:null});
-        if(!running && !starting && onTime(plan) && !s.terminal && s.at<plan.end)
+        if(!running && !starting && onTime(plan) && (!isArena(plan)||arenaBox.checked) && !s.terminal && s.at<plan.end)
           savePlan({...plan,...intent(),bbb:cfg.quickCombo==='bbb'});
         retryAt=0;
         schedule(0);
@@ -1445,7 +1465,7 @@
     }
     function claim(root,s,resume,requireLease=false){
       const here=info(root,s), previous=get(active);
-      if(resume && here && travel.gate(here))return false;
+      if(resume && here && (travel.gate(here) || isArena(here) && readPrefs().arenaAuto===false && !same(here,get(active))))return false;
       if(resume && (!same(planned,here) || !(same(planned,previous)||same(planned,get(scheduled)))))return false;
       if(!here)return !resume && !requireLease;
       if(held(previous) && same(previous,here))return false;
@@ -1510,6 +1530,11 @@
       const skip=skipped(here,settings.skip);
       box.disabled=checking;
       box.checked=!!settings.auto;
+      arenaBox.checked=settings.arenaAuto!==false;
+      arenaBox.disabled=!box.checked || checking;
+      if(!resume && isArena(here) && !arenaBox.checked){
+        enlist.release();planned=null;tip.textContent='Автостарт арены отключён';return;
+      }
       if(here && (resume || settings.auto && !skip) && onTime(here) && !s.terminal){
         const blocked=travel.gate(here);
         if(blocked){enlist.release();planned=null;tip.textContent=blocked;return;}
@@ -1539,7 +1564,7 @@
         tip.textContent=problem || (!box.checked?'':
           skip?'Этот бой пропущен. Автостарт следующих боёв включён.':
           root.dataset.spectator==='true'?'Наблюдение · автостарт недоступен':
-          !here?'Жду время и сторону этого боя':'Для следующего боя в 20:00 МСК');
+          !here?'Жду время и сторону этого боя':'Для следующего боя');
         return;
       }
       if(held(saved)){
@@ -1561,7 +1586,7 @@
       else if(settings.auto && !skip && onTime(here) && enlist.tick(root,s,here,tip,selection))return;
       tip.textContent=(resume?'Возобновлю после восстановления связи. ':joined?'Оставьте вкладку боя открытой. ':'Вступите в бой на сайте. ')+
         '№'+s.ident+' · '+modes[mode]+' · Esc пропустит этот бой.';
-      if(s.at<here.at || s.phase!=='battle' || s.safety || !joined || document.hidden ||
+      if(here.role==='arena' || s.at<here.at || s.phase!=='battle' || s.safety || !joined || document.hidden ||
          anyModal() || checking || !s.ready || (root.dataset.screen && root.dataset.screen!=='battle' && !s.browsing))return;
       retryAt=s.time+1200;
       if(s.pvp && resume && saved.shield && s.view.home && !s.guarding && guardTarget(s.view,true)){
@@ -1578,19 +1603,21 @@
 
   // Header time is server time at the navigation response (not script execution).
   function astraTravel(identity,inArena){
-    const day=86400000, start=61200000, preflight=start-420000, travelAt=start-300000, uid=crypto.randomUUID();
+    const day=86400000, normal=61200000, arenaAt=62100000, uid=crypto.randomUUID();
     const nav=performance.getEntriesByType('navigation')[0];
     let skew=0;
-    function parse(doc,received){
+    function parse(doc,received,start){
       const entries=new Map();
       for(const el of doc.querySelectorAll('[data-cw-header],[data-cw-server-clock]')){
         const a=el.closest('a[href]')||el.querySelector('a[href]');
         if(!a || el.dataset.phase==='result' || ['watch','spectator'].includes(el.dataset.duty))continue;
+        if((start===arenaAt)!==(el.dataset.duty==='arena') || el.hidden)continue;
         const link=new URL(a.getAttribute('href'),location.origin);
         const match=link.pathname.match(/^\/clubs_war_battle\/([1-9]\d*)\/?$/);
         const id=match?.[1] || (link.pathname==='/index.php' && link.searchParams.get('do')==='clubs_war_battle' &&
           (link.searchParams.get('battle_id')||link.searchParams.get('id')));
         const at=+el.dataset.start,end=+el.dataset.end,server=+el.dataset.serverNow;
+        if(start===arenaAt && (!match || !el.dataset.battleId || end!==at+600000))continue;
         if(!id || !/^[1-9]\d*$/.test(id) || el.dataset.battleId && el.dataset.battleId!==id ||
           !['animesss.tv','animesss.com'].includes(link.hostname) || link.protocol!=='https:' ||
           !Number.isSafeInteger(at) || at%day!==start || !Number.isSafeInteger(end) || end<=at ||
@@ -1681,7 +1708,7 @@
       if(new Set(Array.from(fronts).filter(e=>e.dataset.phase!=='result').map(e=>e.dataset.battleId)).size>1)return null;
       return {id:String(plan.id)};
     }
-    const key=(name,at)=>'astra:visit:'+name+':'+Math.floor(at/day);
+    const key=(name,at)=>'astra:visit:'+name+':'+Math.floor(at/day)+(at%day===arenaAt?':arena':'');
     function mark(name,id,at){
       if(!name||!id||!at)return;
       const k=key(name,at)+':joined';
@@ -1696,12 +1723,21 @@
         const name=identity().nick;
         if(!name)return;
         if(!inArena)enableAutoOnce('astra:panel:1:'+name);
+        const arenaSlot=now%day>=normal+600000;
+        const start=arenaSlot?arenaAt:normal, travelAt=start-300000;
+        const preflight=arenaSlot?travelAt:start-420000;
+        const slotAt=Math.floor(now/day)*day+start;
         if(now%day<preflight || now%day>=start+600000){showOrder(null);return;}
         const currentClub=identify().clubId;
         showOrder(managed(currentClub)?GM_getValue(cacheKey(currentClub,Math.floor(now/day)*day+start))?.value:null);
-        const allowed=()=>!document.hidden && name && identity().nick===name && GM_getValue('astra:panel:1:'+name)?.auto;
+        const allowed=()=>{
+          const prefs=GM_getValue('astra:panel:1:'+name);
+          return !document.hidden && name && identity().nick===name && prefs?.auto && (!arenaSlot || prefs.arenaAuto!==false);
+        };
         if(!allowed())return;
-        const k=key(name,now), old=GM_getValue(k+':lock');
+        if(arenaSlot && ![2,4,6].includes(new Date(slotAt).getUTCDay()) &&
+           !document.querySelector('[data-duty="arena"][data-start="'+slotAt+'"]'))return;
+        const k=key(name,slotAt), old=GM_getValue(k+':lock');
         if(old?.until>now)return;
         const claim=async()=>{
           const prior=GM_getValue(k+':lock');
@@ -1710,23 +1746,23 @@
           await new Promise(r=>setTimeout(r,180+Math.random()*250));
           if(GM_getValue(k+':lock')?.uid!==uid)return;
           const stale=Date.now()-performance.timeOrigin>=3600000;
-          let entries=GM_getValue(k+':links') || (!stale && parse(document,nav?.responseStart?performance.timeOrigin+nav.responseStart:Date.now()));
-          if(!entries?.length && (!inArena || stale && document.querySelector('a[data-cw-server-clock],a[data-cw-header]')) && now%day>=preflight && now%day<start+600000 &&
+          let entries=GM_getValue(k+':links') || ((!stale || arenaSlot) && parse(document,nav?.responseStart?performance.timeOrigin+nav.responseStart:Date.now(),start));
+          if(!entries?.length && (arenaSlot || !inArena || stale && document.querySelector('a[data-cw-server-clock],a[data-cw-header]')) && now%day>=preflight && now%day<start+600000 &&
              !(GM_getValue(k+':checked',0)>now)){
-            GM_setValue(k+':checked',now+Math.min(90000,now%day<travelAt?travelAt-now%day:90000));
+            GM_setValue(k+':checked',now+(arenaSlot?(now<slotAt-30000?Math.min(30000,slotAt-30000-now):now<slotAt+30000?10000:60000):Math.min(90000,now%day<travelAt?travelAt-now%day:90000)));
             const response=await fetch('/',{credentials:'same-origin',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(8000)});
             if(response.ok){
               const received=Date.now(), html=await response.text();
               const template=document.createElement('template');
               template.innerHTML=html;
-              entries=parse(template.content,received);
+              entries=parse(template.content,received,start);
             }
           }
           if(!entries?.length || !allowed() || GM_getValue(k+':lock')?.uid!==uid)return;
           const {at}=entries[0],club=identify().clubId, multiple=entries.length>1;
-          if(entries.some(e=>e.at!==at) || multiple && entries.some(e=>!['attack','defend'].includes(e.duty)))return;
+          if(at!==slotAt || arenaSlot && multiple || entries.some(e=>e.at!==at) || multiple && entries.some(e=>!['attack','defend'].includes(e.duty)))return;
           const early=now%day<travelAt;
-          if(!early || multiple)GM_setValue(k+':links',entries);
+          if(!arenaSlot && (!early || multiple))GM_setValue(k+':links',entries);
           const priorChoice=GM_getValue(k+':choice');
           if(multiple && !club)return;
           const previous=priorChoice?.club===club && priorChoice?.at===at?priorChoice:null;
@@ -1757,13 +1793,17 @@
           const opened=GM_getValue(k)?.id;
 
           if(!opened)for(const delta of [1,2,3,7]){
-            const old=key(name,now-day*delta);
+            const old=key(name,slotAt-day*delta);
             for(const suffix of ['',':checked',':choice',':joined',':links',':lock'])GM_deleteValue(old+suffix);
           }
           if(opened===match.id || inArena && String(routeId)===match.id ||
-             inArena && (!multiple || joined && (!command || Date.now()+skew>=at)))return;
+             inArena && !arenaSlot && (!multiple || joined && (!command || Date.now()+skew>=at)))return;
           const active=GM_getValue('astra:running:v2');
           if(String(active?.id)===match.id && active.until>Date.now())return;
+          if(arenaSlot && inArena && (running || starting || state?.phase==='battle' && state.end>Date.now()+skew)){
+            GM_setValue(k+':lock',{until:now+5000});
+            return;
+          }
           if(!allowed() || identify().clubId!==club || Date.now()+skew>=match.end)return;
           // Navigate only the visible tab which won the shared visit lock.
           GM_setValue(k,{id:match.id,opened:true});
@@ -1779,8 +1819,8 @@
         }else await claim();
       }catch{}finally{busy=false}
     }
-    const tick=()=>{poll();const t=(Date.now()+skew)%day;setTimeout(tick,t>=preflight && t<start+600000?5000:Math.min(60000,(preflight-t+day)%day+100))};
-    if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',tick,{once:true});else tick();
+    const tick=()=>{poll();const t=(Date.now()+skew)%day;setTimeout(tick,t>=normal-420000 && t<arenaAt+600000?5000:Math.min(60000,(normal-420000-t+day)%day+100))};
+    if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',tick,{once:true});else Promise.resolve().then(tick);
     document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll()});
     return {mark,choice,gate};
   }
@@ -1809,6 +1849,42 @@
   // Compare time to victory, then the remaining HP at the deadline.
   // The light and reinforced rates are provisional until measured on the range.
   const raidSingle=706; // Battle 106: 45,900 from 65 individual cards before the interruption.
+  // Club arena ends on the first destroyed crystal or the 20:25 deadline.
+  // A shield is useful only to the extent that it absorbs incoming damage.
+  function arenaPlan({hp,enemy,left,incoming,out,shield=0,total=1,oldLoss=0,oldWard=0}){
+    if(!(hp>0 && enemy>0 && left>0))return null;
+    const full=Math.max(0,out+oldLoss),hit=Math.max(0,incoming+oldWard);
+    const credit=Math.min(shield,hit*Math.min(2,left));
+    const reserve=Math.ceil(hit*Math.min(2,left));
+    let best;
+    function consider(count,level,cost,protection){
+      const loss=Math.min(full,cost*count),ward=Math.min(hit,protection*count);
+      const attack=full-loss,pressure=hit-ward;
+      const eta=attack>0?enemy/attack:Infinity;
+      const death=pressure>0?(hp+credit)/pressure:Infinity;
+      const time=Math.min(left,eta,death);
+      const ownHP=Math.max(0,Math.round(hp-Math.max(0,pressure*time-credit)));
+      const enemyHP=Math.max(0,Math.round(enemy-attack*time));
+      const margin=ownHP-enemyHP,win=margin>0;
+      // Protect a small advantage against one more burst. Within safe wins
+      // preserve the most HP. When behind, close the deficit first.
+      const tier=win?(margin>=reserve || eta<=left?3:2):margin===0?1:0;
+      const priority=[tier,tier===3?ownHP:margin,margin,ownHP,-loss,-count];
+      const better=best&&priority.findIndex((v,i)=>v!==best.priority[i]);
+      if(!best || better>=0 && priority[better]>best.priority[better])
+        best={count,level,loss,ward,eta,death,ownHP,enemyHP,margin,win,priority};
+    }
+    consider(0,0,0,0);
+    if(hit>0 && best.eta>1 && best.ownHP<hp){
+      for(let k=1;k<=Math.min(100,total);k++){
+        consider(k,1,90,85);
+        consider(k,2,344,375);
+        consider(k,3,550,515);
+        consider(k,4,1021,674);
+      }
+    }
+    return best;
+  }
   function racePlan({hp,enemy,left,incoming,out,shield=0,total=1,oldLoss=0,oldWard=0,urgent=0,defender=false}){
     if(!(hp>0 && enemy>0 && left>0))return null;
     const n=Math.min(100,total),full=Math.max(0,out+oldLoss),hit=incoming+oldWard;
@@ -2013,10 +2089,11 @@
       const changedWave=v.invasion && v.invasion.next!==plan?.pulse;
       const critical=v.invasion?.next>s.at && v.invasion.next-s.at<=5000 && v.invasion.power>=hp+(v.shield||0);
       const fast=v.invasion && (history.interval||v.invasion.interval)<=2500;
-      if((now-decision<(fast?500:2000) && !changedWave && !(critical && !plan?.urgent && now-decision>=250))||!hp||(!v.invasion && (v.shield==null||!v.shieldMax)))return;
+      const finalArena=v.clubArena && !v.invasion && s.left<=30;
+      if((now-decision<(fast?500:finalArena?1000:2000) && !changedWave && !(critical && !plan?.urgent && now-decision>=250))||!hp||(!v.invasion && (v.shield==null||!v.shieldMax)))return;
       decision=now;
       series.push({now,at:s.at,next:v.invasion?.next,power:v.invasion?.power,hp,enemy,shield:v.shield,guard:s.guarding,blocked:s.current?.blocked});
-      series=series.filter(x=>now-x.now<=(v.invasion?30000:16000));
+      series=series.filter(x=>now-x.now<=(v.invasion?30000:finalArena?8000:16000));
       const old=series[0],dt=(now-old.now)/1000;
       if(dt<4 && !fast && !(v.invasion && v.invasion.power>=hp+(v.shield||0)))return;
       const incoming=dt?Math.max(0,(old.hp-hp)/dt):0,out=enemy && dt?Math.max(0,(old.enemy-enemy)/dt):0;
@@ -2047,10 +2124,12 @@
         }
         return;
       }
-      const proposed=racePlan({hp,enemy,left:s.left,incoming,out,shield:v.shield,total,oldLoss,oldWard:incoming?oldWard:0,defender:!side});
+      const available=v.clubArena && role?.[6]===0 ? role[8]??total : total;
+      const proposed=(v.clubArena?arenaPlan:racePlan)({hp,enemy,left:s.left,incoming,out,shield:v.shield,total:available,oldLoss,oldWard:incoming?oldWard:0,defender:!side});
       const signature=proposed.level+'-'+proposed.count;
       if(planCandidate!==signature){planCandidate=signature;candidateAt=now}
-      if(!plan || proposed.level===4 || proposed.eta<=3 || (now-planAt>=6000 && (now-candidateAt>=2000 || now-planAt>=12000))){
+      if(!plan || proposed.level===4 || proposed.eta<=3 ||
+         v.clubArena && (finalArena || proposed.win!==plan.win || now-planAt>=2000) || (now-planAt>=6000 && (now-candidateAt>=2000 || now-planAt>=12000))){
         plan=proposed;planAt=now;
       }
       local=plan?.count||0;
@@ -2098,11 +2177,11 @@
     function update(root,s){
       const now=Date.now(), c=s.current, club=String(c?.club|| (state?.id===s.ident && state.club) ||player().clubId||'');
       const start=c?.start|| (state?.id===s.ident && state.start) || autoStart.time?.(root,s) ||+document.querySelector('[data-start][data-battle-id="'+s.ident+'"]')?.dataset.start;
-      if((c?.joined || root.dataset.joined==="true") && start && s.ident && !s.terminal && root.dataset.spectator!=='true' && start%86400000===61200000)
+      if((c?.joined || root.dataset.joined==="true") && start && s.ident && !s.terminal && root.dataset.spectator!=='true' && [61200000,62100000].includes(start%86400000))
         travel.mark(player().nick,s.ident,start);
       if(!s.pvp||!s.view?.home||s.terminal||!s.ident||!['2','440'].includes(club)||root.dataset.spectator==='true'||
-         !['attack','defend'].includes(s.side)||!start||start%86400000!==61200000||s.at<start-60000||s.at>=start+600000||
-         !(running || starting || prefs.auto && (s.phase==='scheduled'||autoStart.armed()) && +prefs.skip?.id!==s.ident) ||
+         !['attack','defend'].includes(s.side)||!start||![61200000,62100000].includes(start%86400000)||s.at<start-60000||s.at>=start+600000||
+         !(running || starting || prefs.auto && (start%86400000!==62100000 || prefs.arenaAuto!==false) && (s.phase==='scheduled'||autoStart.armed()) && +prefs.skip?.id!==s.ident) ||
          !(c?.joined || root.dataset.joined==='true' || (!c && running && !s.safety && positionSide(root)) || (key && !c && running)) || c?.spectator){
         if(key)close();
         return;
@@ -2182,7 +2261,10 @@
       const goal=raid && role?.[6]===1?' · вручную':raid && plan?.pulse===raid.next?
         ' · цель щита '+(role?.length===12 && role[9]===raid.pulse?role[11]:plan.goal):'';
       const warning=raid && plan?.shortfall>0?' · не хватает защиты':raid && plan?.eta>s.left?' · не успеваем по урону':'';
-      const label=(status || (s.view?.home?'Автоматическое распределение':''))+hit+goal+warning;
+      const outlook=s.view?.clubArena && !raid && plan?.ownHP!=null && role?.[6]!==1 && forecast && Date.now()-forecast[0]<6500?
+        ' · Прогноз HP к концу боя · мы '+plan.ownHP.toLocaleString('ru-RU')+' · соперник '+plan.enemyHP.toLocaleString('ru-RU')+
+        (plan.margin===0?' · ничья':plan.margin>0?' · ведём':' · отстаём'):'';
+      const label=(status || (s.view?.home?'Автоматическое распределение':''))+hit+goal+warning+outlook;
       const strategy=key && role && s.view?.siege==='pair'?' · '+['Наступление','Лёгкая защита','Серии в щит','Усиленное сдерживание','Критическая защита'][level()]:'';
       if(running && strategy && strategy!==previousStrategy)records?.diagnostic(mode,'Тактика'+strategy);
       previousStrategy=strategy;
@@ -2218,9 +2300,9 @@
     const club=Array.from(document.querySelectorAll('a[href*="/clubs/"]')).find(a=>a.textContent.trim()==='Мой клуб');
     return {nick:nick.trim(),clubId:club?.pathname?.match(/^\/clubs\/(\d+)/)?.[1]};
   }
-  const journal=practice?null:astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.12.3',battle:inBattle,identity:player});
+  const journal=practice?null:astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.13.0',battle:inBattle,identity:player});
   const preferences=astraPreferences(), autoStart=practice?null:astraAutoStart(), travel=practice?null:astraTravel(player,inBattle), team=practice?null:astraTeam();
-  const services=practice?null:astraServices({version:'1.12.3',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
+  const services=practice?null:astraServices({version:'1.13.0',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
   if(!inBattle)return;
   const site=typeof unsafeWindow!=='undefined'?unsafeWindow:window;
   const ranks = ['e', 'd', 'c'];
@@ -3175,7 +3257,7 @@
       }
     }
     const shieldMax=live?.shieldMax||trainingShieldMax;
-    return {side,siege,invasion,home,guarding,ended,fault,attackHP:a,defendHP:b,
+    return {side,siege,invasion,clubArena:d.clubArena!=null || known?.start%86400000===62100000,home,guarding,ended,fault,attackHP:a,defendHP:b,
       attackMax:live?.attackMaxHP??(pair && live?.attackHP!=null?live.maxHP:null)??max('attack'),defendMax:live?.maxHP??max('defend'),
       shieldDuration:live?.shieldDuration??18000,shield,shieldMax,estimated:!live?.shieldMax,guardAt:Math.floor(shieldMax/10),strikeAt:Math.ceil(3*shieldMax/5),
       lead:lead==null?null:side==='defend'?-lead:lead};
@@ -4366,7 +4448,7 @@
       setText('[data-shield]',[value,...extra].filter(Boolean).join(' · '));
       setText('[data-thresholds]',s.view?.invasion?'Вторжение · прогноз по ударам монстров':!practice && smartDefense && !(typeof team!=='undefined' && team?.active())?'Щит ≤ '+fmt(guardAt)+' (10%) · Удар ≥ '+fmt(strikeAt)+' (60%)':'');
       const pair=s.view.siege==='pair';
-      setText('[data-balance]',s.view.invasion?'HP кристалла '+fmt(s.view.attackHP)+' · HP монстров '+fmt(s.view.defendHP):s.lead==null?'':(s.lead===0?'Равенство в пользу защиты':
+      setText('[data-balance]',s.view.invasion?'HP кристалла '+fmt(s.view.attackHP)+' · HP монстров '+fmt(s.view.defendHP):s.lead==null?'':(s.lead===0?(s.view.clubArena?'Ничья · замки остаются у клубов':'Равенство в пользу защиты'):
         (s.lead>0?'Впереди на ':'Отстаём на ')+fmt(Math.abs(s.lead))+(pair?' HP':''))+
         (pair && s.view.attackMax && s.view.defendMax?' · Макс. HP атаки / защиты '+fmt(s.view.attackMax)+' / '+fmt(s.view.defendMax):''));
     }
@@ -4680,8 +4762,15 @@
       const plan=$(ui,'[data-plan]');
       plan.innerHTML='<label><input type="checkbox" data-autostart>Автовступление и автостарт в настоящих боях</label><small>На полигоне запуск только вручную. Настройки общие. Положение «Удар» или «Щит» выбирайте на арене.</small>';
       const auto=$(plan,'input');
+      const extra=document.createElement('label');
+      extra.innerHTML='<input type="checkbox" data-arena-auto>Также арена клубов · 20:15 МСК';
+      auto.parentNode.after(extra);
+      const arenaAuto=extra.firstElementChild;
+      arenaAuto.checked=prefs.arenaAuto!==false;
+      arenaAuto.disabled=!prefs.auto;
+      arenaAuto.onchange=()=>remember({arenaAuto:arenaAuto.checked});
       auto.checked=!!prefs.auto;
-      auto.onchange=()=>remember({auto:auto.checked,skip:null});
+      auto.onchange=()=>{arenaAuto.disabled=!auto.checked;remember({auto:auto.checked,skip:null})};
     }else $(ui,'[data-check-stock]').onclick=()=>verifyStock(false);
     $(ui,'[data-guard-spend]').onchange=event=>{
       if(forcedBattle)return;
