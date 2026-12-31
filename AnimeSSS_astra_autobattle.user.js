@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AnimeSSS — Астра · Автобой PvE
 // @namespace    https://animesss.tv/
-// @version      1.12.2
+// @version      1.12.3
 // @description  Автобой PvE и PvP. В командном бою передаёт роль и темп через Cloudflare. При первом входе на каждой версии отправляет в Discord ник, клуб, сайт, версию, IP, страну и User-Agent. Журнал и счёт PvP уходят в Cloudflare после боя.
 // @homepageURL  https://github.com/Grizordin/Astra
 // @supportURL   https://github.com/Grizordin/Astra/issues
@@ -14,8 +14,6 @@
 // @connect      raw.githubusercontent.com
 // @connect      animesss-astra-team.inaricyn69.workers.dev
 // @grant        GM_info
-// @grant        GM_openInTab
-// @grant        window.focus
 // @grant        unsafeWindow
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -820,6 +818,7 @@
           }
           viewer={...viewer,...next};
         }
+        let seenPulse=0;
         function emit(at,events=[],casts) {
           if(!shared || !at || (!viewer.user_id && !(viewer.joined && viewer.club_id && shared.battle?.invasion)))return;
           if(state?.id===battle && at<state.at){
@@ -830,6 +829,11 @@
             rank_cooldown_ms:delay,rank_ready_at_ms:rankReady};
           observe(data,++seq);
           journal.capture(data);
+          const nextPulse=data.battle?.invasion?.next_ms;
+          if(running && nextPulse>at && nextPulse!==seenPulse && !document.hidden){
+            seenPulse=nextPulse;
+            schedule(0);
+          }
         }
         function update(s,team) {
           const b=s?.battle, rev=int(b?.revision), at=int(s?.server_time_ms);
@@ -1577,28 +1581,6 @@
     const day=86400000, start=61200000, preflight=start-420000, travelAt=start-300000, uid=crypto.randomUUID();
     const nav=performance.getEntriesByType('navigation')[0];
     let skew=0;
-    // Only a newly opened, tagged tab can consume this short-lived request.
-    const focusKey='astra:arena-focus:v1';
-    if(inArena && location.hash?.startsWith('#astra-focus-')){
-      const ticket=GM_getValue(focusKey);
-      if(ticket && location.hash==='#astra-focus-'+ticket.token && location.origin+location.pathname===ticket.url){
-        GM_deleteValue(focusKey);
-        try{window.history.replaceState(window.history.state,'',location.pathname+location.search)}catch{}
-        let done=false;
-        const finish=()=>{done=true;};
-        const ask=()=>{
-          if(done || Date.now()>ticket.until || document.hasFocus())return finish();
-          try{window.focus()}catch{}
-        };
-        if(!document.hasFocus() && Date.now()<=ticket.until){
-          window.addEventListener('focus',finish,{once:true});
-          window.addEventListener('pagehide',finish,{once:true});
-          ask();
-          setTimeout(ask,350);
-          setTimeout(ask,1200);
-        }
-      }
-    }
     function parse(doc,received){
       const entries=new Map();
       for(const el of doc.querySelectorAll('[data-cw-header],[data-cw-server-clock]')){
@@ -1662,7 +1644,10 @@
         const value=v||last?.value||null;
         GM_setValue(k,{checked:now,until:v&&now>=at&&!Object.values(v.orders||{}).includes('hold')?at+600000:now+(!v||at-now<=30000?5000:15000),value});
         GM_deleteValue(cacheKey(club,at-day));
-        if(identify().clubId===club)showOrder(value);
+        if(identify().clubId===club){
+          showOrder(value);
+          if(inArena && typeof schedule==='function' && !document.hidden)schedule(0);
+        }
         return value;
       }).finally(()=>{if(checkingOrder?.task===task)checkingOrder=null});
       checkingOrder={k,task};
@@ -1704,7 +1689,7 @@
     }
     let busy=false;
     async function poll(){
-      if(busy)return;
+      if(busy || document.hidden)return;
       busy=true;
       try{
         const now=Date.now()+skew;
@@ -1714,7 +1699,7 @@
         if(now%day<preflight || now%day>=start+600000){showOrder(null);return;}
         const currentClub=identify().clubId;
         showOrder(managed(currentClub)?GM_getValue(cacheKey(currentClub,Math.floor(now/day)*day+start))?.value:null);
-        const allowed=()=>name && identity().nick===name && GM_getValue('astra:panel:1:'+name)?.auto;
+        const allowed=()=>!document.hidden && name && identity().nick===name && GM_getValue('astra:panel:1:'+name)?.auto;
         if(!allowed())return;
         const k=key(name,now), old=GM_getValue(k+':lock');
         if(old?.until>now)return;
@@ -1760,6 +1745,7 @@
           }
           const opts=GM_getValue('astra:panel:1:'+name);
           if(String(opts?.skip?.id)===match.id && opts.skip.at===match.at)return;
+          if(!allowed())return;
           const result={id:match.id,at,club,multiple,duty:match.duty,explicit:!!command,checked:now};
           if(early){
             if(coordinated)GM_setValue(k+':choice',{...result,early:true});
@@ -1769,32 +1755,28 @@
           GM_setValue(k+':choice',result);
           GM_setValue(k+':lock',{until:coordinated && now<at?Math.min(now+(at-now<=30000?5000:15000),at):match.end});
           const opened=GM_getValue(k)?.id;
-          if(opened!==match.id)GM_setValue(k,{id:match.id,opened:true});
+
           if(!opened)for(const delta of [1,2,3,7]){
             const old=key(name,now-day*delta);
             for(const suffix of ['',':checked',':choice',':joined',':links',':lock'])GM_deleteValue(old+suffix);
           }
-          if(opened===match.id || inArena && String(routeId)===match.id || joined===match.id && !command ||
-             inArena && !multiple || joined && (!command || Date.now()+skew>=at))return;
+          if(opened===match.id || inArena && String(routeId)===match.id ||
+             inArena && (!multiple || joined && (!command || Date.now()+skew>=at)))return;
           const active=GM_getValue('astra:running:v2');
           if(String(active?.id)===match.id && active.until>Date.now())return;
-          const token=crypto.randomUUID(),url=match.url+'#astra-focus-'+token;
-          GM_setValue(focusKey,{token,url:match.url,until:Date.now()+12000});
-          if(typeof GM_openInTab==='function'){
-            try{
-              const tab=await GM_openInTab(url,{active:true,insert:true,setParent:true});
-              if(tab!==false && tab!==null){
-                try{tab?.focus?.()?.catch?.(()=>{})}catch{}
-                return;
-              }
-            }catch{}
-          }
-          const tab=window.open(url,'_blank');
-          if(tab){tab.opener=null;tab.focus();}
-          else if(GM_getValue(focusKey)?.token===token)GM_deleteValue(focusKey);
+          if(!allowed() || identify().clubId!==club || Date.now()+skew>=match.end)return;
+          // Navigate only the visible tab which won the shared visit lock.
+          GM_setValue(k,{id:match.id,opened:true});
+          try{location.assign(match.url)}
+          catch{GM_deleteValue(k);GM_deleteValue(k+':lock')}
         };
-        if(navigator.locks?.request)await navigator.locks.request(k,{ifAvailable:true},lock=>lock&&claim());
-        else await claim();
+        let acquired=false;
+        if(navigator.locks?.request){
+          try{await navigator.locks.request(k,{ifAvailable:true},lock=>{
+            acquired=true;
+            if(lock)return claim();
+          })}catch{if(!acquired)await claim()}
+        }else await claim();
       }catch{}finally{busy=false}
     }
     const tick=()=>{poll();const t=(Date.now()+skew)%day;setTimeout(tick,t>=preflight && t<start+600000?5000:Math.min(60000,(preflight-t+day)%day+100))};
@@ -1810,6 +1792,19 @@
       history.boss=Math.max(history.boss||0,i.power);
       if(i.monster)history.bosses[i.monster]=i.power;
     }else history.normal=i.power;
+    // Server timestamps are independent of browser throttling and network latency.
+    if(i.next>0 && i.pulse>0 && (!history.last || i.pulse>history.last.pulse)){
+      const prev=history.last;
+      if(prev && i.pulse===prev.pulse+1){
+        const gap=i.next-prev.next;
+        if(gap>=500 && gap<=30000){
+          history.observed=gap;
+          history.interval=gap===history.prevGap?gap:i.interval;
+          history.prevGap=gap;
+        }
+      }
+      history.last={next:i.next,pulse:i.pulse};
+    }
   }
   // Compare time to victory, then the remaining HP at the deadline.
   // The light and reinforced rates are provisional until measured on the range.
@@ -1870,7 +1865,9 @@
     }
   }
   function invasionPlan(v,at,left,out,total,previous,history={},prior={}){
-    const i=v.invasion,hp=v.attackHP,enemy=v.defendHP;
+    const i={...v.invasion},hp=v.attackHP,enemy=v.defendHP;
+    if(history.interval>0 && history.observed===history.interval && history.last?.next===i.next)
+      i.interval=history.interval;
     if(!(hp>0 && enemy>0 && left>0 && i.interval>0 && i.power>0))return null;
     const next=i.next>0?i.next:at+i.interval;
     const skip=Math.max(0,Math.ceil((at-next)/i.interval));
@@ -1879,7 +1876,7 @@
     const power=skip?(pulse%6===0?boss:normal):i.power;
     const seconds=Math.max(.1,(next+skip*i.interval-at)/1000);
     const rate=(5*normal+boss)*1000/i.interval/6;
-    const cap=Math.min((prior.pool??total)*raidSingle,v.estimated?Infinity:v.shieldMax||Infinity);
+    const cap=Math.min((prior.pool??total)*(i.interval<=2500?1200:raidSingle),v.estimated?Infinity:v.shieldMax||Infinity);
     let loss=0,eta,regular=0,heavy=0,goal=0,shortfall=0;
     // Only charge for additional protection. The observed DPS already includes
     // time lost to shields in the last sample. Keep a 20k reserve where possible.
@@ -1910,7 +1907,7 @@
     if(skip || !(i.next>at) || seconds>left || seconds>eta)goal=0;
     if(urgent)goal=Math.max(goal,power-hp+1);
     const count=Math.min(total,Math.max(urgent,Math.ceil(Math.max(0,goal-(v.shield||0))/raidSingle)));
-    const plan={count,goal,regular,heavy,shortfall:Math.round(shortfall),level:urgent?4:count?1:0,loss,ward:0,eta,urgent,pulse:i.next};
+    const plan={interval:i.interval,count,goal,regular,heavy,shortfall:Math.round(shortfall),level:urgent?4:count?1:0,loss,ward:0,eta,urgent,pulse:i.next};
     return [plan.count,Math.round(rate),Math.round(out),Math.ceil(hp/rate),Math.ceil(Math.min(left,plan.eta)),plan];
   }
   function shieldAction(s,level,now,lastLight){
@@ -1940,7 +1937,7 @@
     return decide(one,mode,cfg);
   }
   function astraTeam(){
-    let rejectedPulse=0,allocation=false,lastPower=0,reconnectAt=0,caps=false,canPlayAt=0,planAt=0,queueAt=0,planCandidate='',candidateAt=0;
+    let bidAt=0,raidLogAt=0,loggedInterval=0,lastBidPulse=0,rejectedPulse=0,allocation=false,lastPower=0,reconnectAt=0,caps=false,canPlayAt=0,planAt=0,queueAt=0,planCandidate='',candidateAt=0;
     let previousStrategy='',lastFailure='',assignedAt=0,storage='',firstJoin=0,socket=null,key='',member='',next=0,until=0,attempt=0,view=null,role=null,last='',sentAt=0,sample=null;
     let history={bosses:{}},plan=null,lastLight=-Infinity,lastPulse=0;
     let forecast=null,status='',series=[],local=0,decision=0,latest=null;
@@ -1953,7 +1950,7 @@
     function close(reset=true){
       const old=socket;socket=null;
       if(old)try{old.close()}catch{}
-      if(reset){planAt=canPlayAt=queueAt=candidateAt=0;planCandidate=previousStrategy='';history={bosses:{}};plan=null;lastLight=-Infinity;lastPulse=rejectedPulse=0;key='';assignedAt=0;role=null;latest=null;next=until=attempt=0;local=0;forecast=null;series=[];sample=null;decision=0;status=''}
+      if(reset){raidLogAt=loggedInterval=lastBidPulse=0;planAt=canPlayAt=queueAt=candidateAt=0;planCandidate=previousStrategy='';history={bosses:{}};plan=null;lastLight=-Infinity;lastPulse=rejectedPulse=0;key='';assignedAt=0;role=null;latest=null;next=until=attempt=0;local=0;forecast=null;series=[];sample=null;decision=0;status=''}
     }
     function level(){
       if(!latest || !role?.[2])return 0;
@@ -2015,12 +2012,13 @@
       rememberPulse(history,v.invasion);
       const changedWave=v.invasion && v.invasion.next!==plan?.pulse;
       const critical=v.invasion?.next>s.at && v.invasion.next-s.at<=5000 && v.invasion.power>=hp+(v.shield||0);
-      if((now-decision<2000 && !(changedWave && now-decision>=500) && !(critical && !plan?.urgent && now-decision>=250))||!hp||(!v.invasion && (v.shield==null||!v.shieldMax)))return;
+      const fast=v.invasion && (history.interval||v.invasion.interval)<=2500;
+      if((now-decision<(fast?500:2000) && !changedWave && !(critical && !plan?.urgent && now-decision>=250))||!hp||(!v.invasion && (v.shield==null||!v.shieldMax)))return;
       decision=now;
       series.push({now,at:s.at,next:v.invasion?.next,power:v.invasion?.power,hp,enemy,shield:v.shield,guard:s.guarding,blocked:s.current?.blocked});
       series=series.filter(x=>now-x.now<=(v.invasion?30000:16000));
       const old=series[0],dt=(now-old.now)/1000;
-      if(dt<4 && !(v.invasion && v.invasion.power>=hp+(v.shield||0)))return;
+      if(dt<4 && !fast && !(v.invasion && v.invasion.power>=hp+(v.shield||0)))return;
       const incoming=dt?Math.max(0,(old.hp-hp)/dt):0,out=enemy && dt?Math.max(0,(old.enemy-enemy)/dt):0;
       if(v.siege!=='pair'){
         local=incoming>0 && v.shield<=v.guardAt?Math.min(total,k+1):v.shield>=v.strikeAt?0:k;
@@ -2039,10 +2037,14 @@
         const proposed=result?.[5];
         if(!proposed){forecast=plan=null;local=0;return}
         // Lock the ordinary goal within a pulse, except for a lethal hit.
-        if(changedWave || !plan || proposed.urgent || plan.urgent || proposed.eta<=3){
+        if(changedWave || !plan || fast && proposed.goal>plan.goal && !s.view.shield || proposed.urgent || plan.urgent || proposed.eta<=3){
           plan=proposed;planAt=now;local=plan.count;
         }
         forecast=[now,local,...result.slice(1,5)];
+        if(plan.interval!==loggedInterval || now-raidLogAt>=30000){
+          loggedInterval=plan.interval;raidLogAt=now;
+          records?.diagnostic(mode,'Нашествие · '+plan.interval+' мс · удар '+v.invasion.power+' · цель '+plan.goal+' · щит '+(v.shield||0)+' · группа '+(role?.[8]??total));
+        }
         return;
       }
       const proposed=racePlan({hp,enemy,left:s.left,incoming,out,shield:v.shield,total,oldLoss,oldWard:incoming?oldWard:0,defender:!side});
@@ -2079,7 +2081,10 @@
         bid=[i.pulse,plan.goal,amount,priority,s.view.shield||0];
       }
       const state=[play,local,eligible,urgent,!!i,...(bid && (bid[1] || bid[2])?bid.slice(0,4):[])].join('-');
-      if(!force && now-sentAt<10000 && (state===last || now-sentAt<500))return;
+      // New pulse takes priority over a refresh of the previous bid.
+      const newPulse=bid && bid[0]!==lastBidPulse && plan.interval<=2500;
+      if(!force && now-sentAt<10000 && (state===last || now-sentAt<(bid && plan.interval<=2500?650:500) && !newPulse))return;
+      if(bid){if(newPulse)bidAt=now;lastBidPulse=bid[0];}
       const dt=sample?(now-sample.at)/1000:0;
       const rate=(x,y)=>dt>0 && x!=null && y!=null?Math.min(1000000,Math.max(0,Math.round((x-y)/dt))):0;
       const blocked=s.current?.blocked;
@@ -2160,7 +2165,11 @@
     }
     window.addEventListener('pagehide',()=>close());
     return {tick(root,s){
-      try{update(root,s)}catch{status='Координатор недоступен'}
+      try{update(root,s)}catch(err){
+        status='Координатор недоступен';
+        if(lastFailure!=='update')records?.diagnostic(mode,'Сбой координатора · '+err?.name);
+        lastFailure='update';return;
+      }
       if(running && s.view?.invasion && !s.safety){
         const failure=!key?'нет группы':!connected() && Date.now()-firstJoin>2500?'нет соединения':
           connected() && !role && Date.now()-firstJoin>3000?'нет ответа':'';
@@ -2188,6 +2197,14 @@
     active:()=>!!key,pending:()=>{
       const v=latest?.s.view;
       const danger=v?.invasion?.power>=v?.attackHP+(v?.shield||0);
+      if(v?.invasion && plan?.interval<=2500 && plan.goal>(v.shield||0) && latest.play &&
+         plan.pulse===v.invasion.next && latest.s.guardSpend && role?.[6]!==1 &&
+         !latest.s.series?.rank && !(latest.s.charge>=100 && cfg.ult)){
+        // A prior pulse's slot is not a decision for the current strike.
+        const now=Date.now();
+        if(!connected() && now-reconnectAt<300)return true;
+        if(allocation && lastBidPulse===v.invasion.pulse && role?.[9]!==lastBidPulse && now-bidAt<180)return true;
+      }
       if(v?.invasion)return !!key && danger && (!role || !connected() || Date.now()-assignedAt>=15500) && Date.now()-reconnectAt<350;
       return !!key && !role && Date.now()-firstJoin<650;
     }};
@@ -2201,9 +2218,9 @@
     const club=Array.from(document.querySelectorAll('a[href*="/clubs/"]')).find(a=>a.textContent.trim()==='Мой клуб');
     return {nick:nick.trim(),clubId:club?.pathname?.match(/^\/clubs\/(\d+)/)?.[1]};
   }
-  const journal=practice?null:astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.12.2',battle:inBattle,identity:player});
+  const journal=practice?null:astraQueue({endpoint:'https://animesss-astra-logs.inaricyn69.workers.dev/report',publicReport:true,version:'1.12.3',battle:inBattle,identity:player});
   const preferences=astraPreferences(), autoStart=practice?null:astraAutoStart(), travel=practice?null:astraTravel(player,inBattle), team=practice?null:astraTeam();
-  const services=practice?null:astraServices({version:'1.12.2',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
+  const services=practice?null:astraServices({version:'1.12.3',base:'https://raw.githubusercontent.com/Grizordin/Astra/main',download:'https://raw.githubusercontent.com/Grizordin/Astra/main/AnimeSSS_astra_autobattle.user.js',access:'https://animesss-astra-logs.inaricyn69.workers.dev/report',identity:player});
   if(!inBattle)return;
   const site=typeof unsafeWindow!=='undefined'?unsafeWindow:window;
   const ranks = ['e', 'd', 'c'];
@@ -3866,9 +3883,15 @@
       fallback='';
       lastMove='Ещё нет действий';
       note='Проверяю арену';
-      team?.tick(current,fresh);
-      if(!team?.pending())syncSeries(current,fresh);
-      render(s);
+      // A presentation or connection failure must not tear down the battle lease.
+      const initPart=(stage,fn)=>{
+        try{fn()}catch(err){
+          try{records?.diagnostic(mode,'Ошибка запуска · '+stage+' · '+err?.name)}catch{}
+        }
+      };
+      initPart('координатор',()=>team?.tick(current,fresh));
+      initPart('серия',()=>{if(!team?.pending())syncSeries(current,fresh);});
+      initPart('панель',()=>render(s));
       schedule(0);
     }
     let entered=false;
@@ -4084,8 +4107,8 @@
   }
   // Wake on native changes without polling the full arena every animation frame.
   let watchedRoot=null;
-  const readyObserver=typeof MutationObserver==='function'?new MutationObserver(()=>{
-    if(running && !document.hidden) schedule(0);
+  const readyObserver=typeof MutationObserver==='function'?new MutationObserver(changes=>{
+    if(!document.hidden && (running || prefs.auto && changes.some(e=>e.attributeName==='data-battle-status')))schedule(0);
   }):null;
   function loop() {
     try {
@@ -4094,7 +4117,7 @@
       if(root!==watchedRoot && readyObserver){
         readyObserver.disconnect();
         watchedRoot=root;
-        if(root)readyObserver.observe(root,{attributes:true,attributeFilter:['data-action-ready','data-screen','data-guarding','data-arena-visible']});
+        if(root)readyObserver.observe(root,{attributes:true,attributeFilter:['data-action-ready','data-screen','data-guarding','data-arena-visible','data-battle-status']});
       }
       if (!root) {
         if (running) pauseFor('Жду возвращения арены');
@@ -4113,7 +4136,7 @@
       prepareStock(root,s);
       journal?.fromDOM(s);
       autoStart?.tick(root,s);
-      team?.tick(root,s);
+      try{team?.tick(root,s)}catch(err){if(running)records?.diagnostic(mode,"Сбой панели координатора · "+err?.name)}
       if (running) step(root,s);
       render(s);
     } catch (err) {
